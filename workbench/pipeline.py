@@ -378,7 +378,7 @@ def prepare(project, progress):
         manifest = {
             "project": project["title"], "voice": voice, "voice_provider": provider, "fps": FPS,
             "duration": frames / FPS,
-            "clips": [manifest_clip(cut) for cut in cuts],
+            "clips": [manifest_clip(cut, row) for cut, (row, _) in zip(cuts, pairs, strict=True)],
         }
         if cloud_voice:
             manifest.update(voice_id=minimax_voice.VOICE_ID, voice_model=minimax_voice.MODEL)
@@ -387,7 +387,7 @@ def prepare(project, progress):
     return {"folder": run_dir, "audio": run_dir / "旁白.wav", "cuts": cuts, "frames": frames, "voice": voice}
 
 
-def manifest_clip(cut):
+def manifest_clip(cut, row):
     record = {"text": cut.line, "source": cut.asset["path"], "source_start": 0,
               "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
               "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end}
@@ -396,6 +396,8 @@ def manifest_clip(cut):
         used_end = min(origin["end_ms"], origin["start_ms"] + round(used_frames * 1000 / FPS))
         record.update(clip_name=cut.asset["name"], origin=origin,
                       original_used_start_ms=origin["start_ms"], original_used_end_ms=used_end)
+    if "copy_review" in row:
+        record["copy_review"] = row["copy_review"]
     return record
 
 

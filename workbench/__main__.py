@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
+from .copy_desk import CopyDesk
 
 
 DEPS = p.STATE / "deps"
@@ -182,6 +183,9 @@ class Workbench:
         row = tk.Frame(right, bg=PANEL)
         row.pack(fill="x", pady=(0, 9))
         self.label(row, "文案与镜头", size=16, bold=True).pack(side="left")
+        self.button(row, "业务资料与文案池", self.open_copy_desk).pack(side="right")
+        row = tk.Frame(right, bg=PANEL)
+        row.pack(fill="x", pady=(0, 7))
         self.button(row, "Codex 匹配", self.match_visual, primary=True).pack(side="right")
         self.button(row, "按标签匹配", self.match).pack(side="right", padx=(7, 0))
         self.button(row, "编辑文案", self.edit_copy).pack(side="right", padx=7)
@@ -642,6 +646,12 @@ class Workbench:
                 self.set_copy(p.read_copy(path))
             except (ValueError, OSError) as error:
                 self.error(error)
+
+    def open_copy_desk(self):
+        if self.busy or self.delivery_active:
+            self.note.set("请等待当前操作结束后再打开文案池。")
+            return None
+        return CopyDesk(self)
 
     def edit_copy(self):
         dialog = tk.Toplevel(self.root, bg=PANEL)
