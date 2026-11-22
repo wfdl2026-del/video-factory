@@ -1,6 +1,7 @@
 """Suggest tags for imported clips from their visible content."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -68,15 +69,28 @@ reason 用一句简短中文写画面里哪一点对应旁白，或欠缺什么�
 
 
 def executable():
-    native = shutil.which("codex.exe")
-    candidates = [Path(native)] if native else []
-    shim = shutil.which("codex.cmd")
-    if shim:
-        bundled = Path(shim).parent / "node_modules/@openai/codex/node_modules/@openai"
-        candidates.extend(sorted(bundled.glob("codex-win32-*/vendor/*/bin/codex.exe")))
-    if candidates:
-        return candidates[0].resolve()
+    """Find the vision CLI: Codex by default, Claude Code when chosen or when Codex is absent."""
+    choice = os.environ.get("VIDEO_WORKBENCH_AI", "").strip().lower()
+    if choice != "claude":
+        native = shutil.which("codex.exe")
+        candidates = [Path(native)] if native else []
+        shim = shutil.which("codex.cmd")
+        if shim:
+            bundled = Path(shim).parent / "node_modules/@openai/codex/node_modules/@openai"
+            candidates.extend(sorted(bundled.glob("codex-win32-*/vendor/*/bin/codex.exe")))
+        if not candidates and os.name != "nt" and shutil.which("codex"):
+            candidates.append(Path(shutil.which("codex")))
+        if candidates:
+            return candidates[0].resolve()
+    if choice in ("", "claude"):
+        found = shutil.which("claude.exe") or shutil.which("claude")
+        if found:
+            return Path(found).resolve()
     raise ValueError("未找到 Codex CLI。请安装并登录 Codex，或继续使用手填标签。")
+
+
+def is_claude(binary):
+    return Path(binary).stem.lower() == "claude"
 
 
 def contact_sheet(shots, folder):
@@ -128,6 +142,8 @@ def parse_result(response, shots, revisions):
 
 
 def ask(binary, folder, schema, prompt, image=None):
+    if is_claude(binary):
+        return ask_claude(binary, folder, schema, prompt, image)
     schema_path = folder / "schema.json"
     p.write_json(schema_path, schema)
     result = folder / "result.json"
@@ -143,6 +159,26 @@ def ask(binary, folder, schema, prompt, image=None):
     if not result.is_file():
         raise ValueError("Codex 未返回结果，请检查登录状态后重试。")
     return result.read_text(encoding="utf-8")
+
+
+def ask_claude(binary, folder, schema, prompt, image=None):
+    """Same contract as the Codex call: read-only, one optional picture, JSON that fits the schema."""
+    if image:
+        prompt = f"先用 Read 工具查看图片 {Path(image).name}（在当前目录），再回答。\n\n" + prompt
+    output = p.run(
+        binary, "-p", "--output-format", "json", "--json-schema", json.dumps(schema, ensure_ascii=False),
+        "--model", os.environ.get("VIDEO_WORKBENCH_CLAUDE_MODEL", "sonnet"), "--setting-sources", "",
+        "--strict-mcp-config", "--no-session-persistence", "--allowedTools", "Read",
+        "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Task",
+        timeout=240, input_text=prompt, cwd=folder,
+    )
+    try:
+        reply = json.loads(output)
+        if reply.get("is_error") or "structured_output" not in reply:
+            raise ValueError(reply.get("result", "")[:300])
+        return json.dumps(reply["structured_output"], ensure_ascii=False)
+    except (ValueError, AttributeError) as error:
+        raise ValueError(f"Claude Code 未返回结果，请检查登录状态后重试。{error}") from error
 
 
 def label(binary, assets):

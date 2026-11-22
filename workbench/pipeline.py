@@ -33,7 +33,8 @@ SAMPLES_PER_FRAME = SAMPLE_RATE // FPS
 VIDEO_TYPES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv"}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_VOICE = "minimax"
-VOICE_OPTIONS = {"minimax": minimax_voice.LABEL, "windows": "Windows 本机语音"}
+EDGE_VOICE = "zh-CN-YunyangNeural"
+VOICE_OPTIONS = {"minimax": minimax_voice.LABEL, "windows": "Windows 本机语音", "edge": "Edge 在线语音（免费）"}
 
 DEMO_TAGS = (
     "买数控车床，能不能做，开场",
@@ -58,6 +59,20 @@ def run(*args, timeout=120, env=None, input_text=None, cwd=None) -> str:
         detail = result.stderr.strip() or result.stdout.strip()
         raise ValueError(f"{args[0]} 处理失败\n{detail[-1500:]}")
     return result.stdout.strip()
+
+
+def run_bytes(*args, timeout=120) -> bytes:
+    """Like run(), for tools whose output is binary data on stdout."""
+    try:
+        result = subprocess.run([str(arg) for arg in args], capture_output=True, timeout=timeout,
+                                creationflags=NO_WINDOW)
+    except FileNotFoundError as error:
+        raise ValueError(f"找不到 {args[0]}，请确认它已安装。") from error
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{args[0]} 处理超时，请检查素材后重试。") from error
+    if result.returncode:
+        raise ValueError(f"{args[0]} 处理失败\n{result.stderr.decode('utf-8', 'replace')[-1500:]}")
+    return result.stdout
 
 
 def write_json(path, value):
@@ -278,9 +293,15 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def fallback_voice():
+    return "windows" if os.name == "nt" else "edge"
+
+
 def voice_profile(provider):
     if provider == "minimax":
         return [provider, minimax_voice.VOICE_ID, minimax_voice.MODEL, SAMPLE_RATE]
+    if provider == "edge":
+        return [provider, EDGE_VOICE, SAMPLE_RATE]
     return [provider, file_hash(ROOT / "workbench" / "voice.ps1"), SAMPLE_RATE]
 
 
@@ -321,6 +342,25 @@ def synthesize_minimax(requests, scratch, progress):
     return minimax_voice.LABEL
 
 
+def synthesize_edge(requests, scratch, progress):
+    """Microsoft Edge read-aloud voices: free, online, sends only the narration text."""
+    try:
+        import asyncio
+        import edge_tts
+    except ImportError:
+        raise ValueError("Edge 在线语音需要 edge-tts 组件，请在配音菜单换用其他音色。") from None
+    source = scratch / "edge-source.mp3"
+    for index, request in enumerate(requests, 1):
+        progress(f"Edge 在线语音正在合成第 {index}/{len(requests)} 句…")
+        try:
+            asyncio.run(edge_tts.Communicate(request["text"], EDGE_VOICE).save(str(source)))
+            run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
+                "-ac", "1", "-ar", SAMPLE_RATE, "-c:a", "pcm_s16le", request["path"], timeout=30)
+        except Exception as error:
+            raise ValueError(f"第 {index} 句配音失败，请检查网络后重试。{error}") from None
+    return VOICE_OPTIONS["edge"]
+
+
 def wav_length(path):
     try:
         with wave.open(str(path), "rb") as audio:
@@ -347,6 +387,8 @@ def cached_speech(pairs, profile, scratch, progress):
     if jobs:
         if provider == "minimax":
             voice = synthesize_minimax(jobs, scratch, progress)
+        elif provider == "edge":
+            voice = synthesize_edge(jobs, scratch, progress)
         else:
             progress(f"Windows 本机语音正在合成 {len(jobs)} 句新旁白…")
             voice = synthesize_windows(jobs, scratch)
@@ -497,7 +539,7 @@ def prepare(project, progress, previous_folder=None, *, duration_bounds=None):
         else:
             requests, reuse["speech_synthesized"], voice = cached_speech(pairs, profile, scratch, progress)
             progress("正在对齐镜头和字幕…")
-            cuts, frames = assemble_narration(pairs, requests, audio, provider == "minimax")
+            cuts, frames = assemble_narration(pairs, requests, audio, provider != "windows")
         if duration_bounds and not duration_bounds[0] <= frames / FPS <= duration_bounds[1]:
             cuts, frames = fit_duration(cuts, frames, audio, duration_bounds)
             subtitles.unlink(missing_ok=True)
@@ -528,7 +570,7 @@ def manifest_clip(cut, row):
               "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
               "caption": cut.caption,
               "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end,
-              "video_key": digest(["vertical-1080-v1", cut.asset["path"], file_revision(cut.asset["path"]),
+              "video_key": digest(["vertical-1080-v2", cut.asset["path"], file_revision(cut.asset["path"]),
                                    cut.end - cut.start])}
     if origin := cut.asset.get("origin"):
         used_frames = cut.end - cut.start - cut.freeze
@@ -652,11 +694,15 @@ def render_plates(prepared, progress):
             continue
         frame_count = cut.end - cut.start
         # Keep the original composition and create exact 30 fps clip boundaries.
-        filters = ("scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                   "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,"
+        # Footage that is not already vertical sits on a blurred copy of itself instead of black bars.
+        filters = ("split[full][back];"
+                   "[back]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,"
+                   "eq=brightness=-0.06,scale=1080:1920,setsar=1[bg];"
+                   "[full]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
+                   "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,"
                    f"tpad=stop_mode=clone:stop_duration={frame_count / FPS:.6f}")
         run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", cut.asset["path"],
-            "-vf", filters, "-frames:v", frame_count, "-an", "-threads", 4, "-c:v", "libx264",
+            "-filter_complex", filters, "-frames:v", frame_count, "-an", "-threads", 4, "-c:v", "libx264",
             "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", plate, timeout=180)
         item["video_hash"] = file_hash(plate)
         plates.append(plate)

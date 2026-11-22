@@ -1,0 +1,71 @@
+"""Run the home-screen one-click video without the Windows UI, for acceptance runs on any machine.
+
+    python scripts/quick_video_check.py "一句主题" clip1.mp4 clip2.mp4 ...
+
+Uses the same quick_video.make() as the 生成视频 button. Set VIDEO_WORKBENCH_HOME to keep the run's data
+apart from a real workspace, VIDEO_WORKBENCH_AI=claude to use Claude Code instead of Codex, and
+--voice edge|windows|minimax to pick the narration voice. Prints the plan with source time ranges and
+writes a contact sheet of the finished video next to it.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from workbench import pipeline as p, quick_video  # noqa: E402
+
+
+def contact_sheet(video, seconds, target):
+    """Two frames per second of the finished video, each stamped with its time."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    with TemporaryDirectory() as scratch:
+        p.run("ffmpeg", "-v", "error", "-y", "-i", video, "-vf", "fps=2,scale=180:-2", "-q:v", 3,
+              Path(scratch) / "%03d.jpg", timeout=120)
+        frames = sorted(Path(scratch).glob("*.jpg"))
+        with Image.open(frames[0]) as first:
+            width, height = first.size
+        columns = 10
+        sheet = Image.new("RGB", (columns * width, -(-len(frames) // columns) * height), "black")
+        draw = ImageDraw.Draw(sheet)
+        font = ImageFont.load_default(size=18)
+        for index, frame in enumerate(frames):
+            x, y = index % columns * width, index // columns * height
+            with Image.open(frame) as picture:
+                sheet.paste(picture, (x, y))
+            draw.text((x + 4, y + 4), f"{index / 2:.1f}s", fill="yellow", font=font, stroke_width=2, stroke_fill="black")
+        sheet.save(target, quality=88)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("topic")
+    parser.add_argument("clips", nargs="+")
+    parser.add_argument("--voice", default=p.fallback_voice(), choices=tuple(p.VOICE_OPTIONS))
+    args = parser.parse_args()
+    project = {"title": "短视频项目", "assets": [p.clip_info(path) for path in args.clips], "rows": [],
+               "draft_root": "", "voice_provider": args.voice}
+    result, prepared = quick_video.make(project, args.topic, lambda note: print("·", note, flush=True))
+    folder = Path(result["video"]).parent
+    record = json.loads((folder / "一键成片.json").read_text(encoding="utf-8"))
+    print(f"\n{result['title']} · {result['duration']:.2f} 秒 · {result['voice']}")
+    print(f"成片：{result['video']}")
+    for number, (beat, cut) in enumerate(zip(record["beats"], prepared["cuts"]), 1):
+        where = (f"[{beat['phase']}·{beat['action']}] {beat['source']} {beat['cut_start_ms'] / 1000:.1f}–"
+                 f"{beat['cut_end_ms'] / 1000:.1f}s (最清楚 {beat['key_ms'] / 1000:.1f}s)" if "phase" in beat
+                 else f"{beat['shot']} {cut.asset.get('name', '')}")
+        print(f"{number}. {where} → 成片 {cut.start / p.FPS:.2f}–{cut.end / p.FPS:.2f}s"
+              f"{f'，末帧定格 {cut.freeze / p.FPS:.2f}s' if cut.freeze else ''}")
+        print(f"   旁白：{beat['line']}\n   依据：{beat['evidence']}")
+    print(f"补拍提示：{result['missing'] or '无'}")
+    sheet = folder / "看片联络表.jpg"
+    contact_sheet(result["video"], result["duration"], sheet)
+    print(f"联络表：{sheet}")
+
+
+if __name__ == "__main__":
+    main()

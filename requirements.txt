@@ -6,3 +6,4 @@ imageio==2.38.2
 numpy==2.4.6
 pymediainfo==7.0.1
 uiautomation==2.0.29
+edge-tts==7.3.1
