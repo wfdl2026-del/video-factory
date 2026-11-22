@@ -1,0 +1,816 @@
+from copy import deepcopy
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import site
+import subprocess
+from threading import Event, Thread
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from . import batch, delivery, jianying_export, minimax_voice, pipeline as p
+
+
+DEPS = p.STATE / "deps"
+if DEPS.is_dir():
+    site.addsitedir(str(DEPS))
+
+BG = "#edf2ef"
+PANEL = "#ffffff"
+DARK = "#142827"
+INK = "#182c2a"
+MUTED = "#516661"
+LINE = "#dae5df"
+ACCENT = "#daed83"
+FONT = "Microsoft YaHei UI"
+
+
+class Workbench:
+    def __init__(self, root):
+        self.root = root
+        self.project = p.load_session()
+        self.busy = False
+        self.delivery_window = None
+        self.delivery_draft = None
+        self.delivery_active = False
+        self.batch_delivery = None
+        self.start_delivery = None
+        self.events = Queue()
+        self.prepared = self.last_result = None
+        self.buttons = []
+        self.draft_option = tk.StringVar(value=self.project.get("draft_root") or str(p.default_draft_root()))
+        self.title = tk.StringVar(value=self.project["title"])
+        self.voice_choice = tk.StringVar(value=p.VOICE_OPTIONS[p.voice_provider(self.project)])
+        self.note = tk.StringVar(value="导入视频和文案，或载入数控样片开始。")
+        self.summary = tk.StringVar()
+        self.output_label = tk.StringVar(value="等待生成")
+        saved = self.project.get("last_draft")
+        if saved and Path(saved["draft"]).is_dir():
+            self.last_result = saved
+            self.output_label.set(f"上次草稿  ·  {saved['duration']:.2f} 秒")
+        self.tags = tk.StringVar()
+        self.choice = tk.StringVar()
+        self.create_styles()
+        self.build()
+        self.refresh()
+        self.root.after(100, self.poll)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after_idle(self.resume_batch_delivery)
+
+    def create_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Treeview", font=(FONT, 10), rowheight=35, borderwidth=0,
+                        background=PANEL, foreground=INK, fieldbackground=PANEL)
+        style.configure("Treeview.Heading", font=(FONT, 10, "bold"), relief="flat",
+                        background="#e9f0eb", foreground=DARK, padding=7)
+        style.map("Treeview", background=[("selected", "#dcebe1")], foreground=[("selected", DARK)])
+        style.configure("TEntry", fieldbackground="#f7faf8", foreground=INK, padding=5)
+        style.configure("TCombobox", fieldbackground="#f7faf8", foreground=INK, padding=5)
+
+    def button(self, parent, text, action, *, primary=False, quiet=False, managed=True):
+        bg, fg = (ACCENT, DARK) if primary else (("#29413d", "white") if quiet else ("#e9f2eb", DARK))
+        button = tk.Button(
+            parent, text=text, command=action, font=(FONT, 10, "bold"), cursor="hand2",
+            background=bg, foreground=fg, activebackground="#c5dc8a", activeforeground=DARK,
+            disabledforeground="#81908b", borderwidth=0, padx=13, pady=8, takefocus=True,
+        )
+        if managed:
+            self.buttons.append(button)
+        return button
+
+    def label(self, parent, text="", *, variable=None, size=10, color=INK, bg=PANEL, bold=False, **kwargs):
+        return tk.Label(parent, text=text, textvariable=variable, bg=bg, fg=color, anchor="w",
+                        font=(FONT, size, "bold" if bold else "normal"), **kwargs)
+
+    def panel(self, parent):
+        return tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1, padx=16, pady=13)
+
+    def table(self, parent, columns, sizes, labels, height, *, layout_row=None):
+        box = tk.Frame(parent, bg=PANEL)
+        tree = ttk.Treeview(box, columns=columns, show="headings", selectmode="browse", height=height)
+        for col, width, label in zip(columns, sizes, labels):
+            tree.heading(col, text=label, anchor="w")
+            tree.column(col, width=width, minwidth=45, anchor="w", stretch=(col == columns[0]))
+        bar = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", expand=True, fill="both")
+        if layout_row is None:
+            box.pack(fill="both", expand=True)
+        else:
+            box.grid(row=layout_row, column=0, sticky="nsew")
+        return tree
+
+    def build(self):
+        root = self.root
+        root.title("视频工作台")
+        root.configure(bg=BG)
+        root.geometry("1180x780")
+        root.minsize(990, 690)
+        root.option_add("*Font", (FONT, 10))
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(2, weight=1)
+
+        header = tk.Frame(root, bg=DARK, padx=24, pady=16)
+        header.grid(row=0, column=0, sticky="ew")
+        self.label(header, "视频工作台", size=22, color="white", bg=DARK, bold=True).pack(side="left")
+        self.label(header, "剪映专业版", size=11, color="#c4d4cb", bg=DARK).pack(side="left", padx=20)
+        self.button(header, "载入数控样片", self.demo, quiet=True).pack(side="right")
+        self.button(header, "批量交付", self.open_batch_delivery, quiet=True).pack(side="right", padx=(8, 0))
+        self.button(header, "飞书交付", self.open_delivery, quiet=True).pack(side="right", padx=8)
+        self.button(header, "导出并上传飞书", lambda: self.open_delivery(automatic=True), primary=True).pack(side="right")
+
+        intro = tk.Frame(root, bg=BG)
+        intro.grid(row=1, column=0, sticky="ew", padx=24, pady=(14, 12))
+        self.label(intro, "项目名称", color=MUTED, bg=BG).pack(side="left", padx=(0, 9))
+        self.project_name = ttk.Entry(intro, textvariable=self.title, width=24)
+        self.project_name.pack(side="left")
+        self.title.trace_add("write", self.rename)
+        self.label(intro, variable=self.summary, color=MUTED, bg=BG).pack(side="left", padx=16)
+        self.button(intro, "选择剪映草稿目录", self.pick_root).pack(side="right")
+
+        body = tk.Frame(root, bg=BG)
+        body.grid(row=2, column=0, sticky="nsew", padx=24)
+        body.columnconfigure(0, weight=0, minsize=348)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        left = self.panel(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(1, weight=1)
+        row = tk.Frame(left, bg=PANEL)
+        row.grid(row=0, column=0, sticky="ew", pady=(0, 9))
+        self.label(row, "素材库", size=16, bold=True).pack(side="left")
+        self.button(row, "导入素材", self.choose_assets).pack(side="right")
+        self.assets = self.table(left, ("file", "time"), (220, 56), ("素材", "时长"), 3, layout_row=1)
+        self.assets.bind("<<TreeviewSelect>>", self.show_asset)
+
+        preview = tk.Frame(left, bg="#132928", height=124, width=240)
+        preview.grid(row=2, column=0, sticky="ew", pady=(9, 8))
+        preview.pack_propagate(False)
+        self.poster = tk.Label(preview, bg="#132928", fg="#b9ccc5", text="选中素材后查看预览")
+        self.poster.pack(fill="both", expand=True)
+        self.label(left, "镜头标签（用逗号隔开）", size=9, color=MUTED).grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        ttk.Entry(left, textvariable=self.tags).grid(row=4, column=0, sticky="ew")
+        tools = tk.Frame(left, bg=PANEL)
+        tools.grid(row=5, column=0, sticky="ew", pady=(7, 0))
+        self.button(tools, "保存标签", self.save_tags).pack(side="left")
+        self.button(tools, "播放素材", self.play_asset).pack(side="right")
+
+        right = self.panel(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        row = tk.Frame(right, bg=PANEL)
+        row.pack(fill="x", pady=(0, 9))
+        self.label(row, "文案与镜头", size=16, bold=True).pack(side="left")
+        self.button(row, "自动匹配", self.match, primary=True).pack(side="right")
+        self.button(row, "编辑文案", self.edit_copy).pack(side="right", padx=7)
+        self.button(row, "导入文案", self.choose_copy).pack(side="right")
+        self.rows = self.table(right, ("copy", "shot"), (308, 170), ("旁白文案", "对应镜头"), 6)
+        self.rows.bind("<<TreeviewSelect>>", self.show_row)
+        selector = tk.Frame(right, bg=PANEL)
+        selector.pack(fill="x", pady=(10, 0))
+        self.label(selector, "所选句的镜头", color=MUTED).pack(side="left", padx=(0, 7))
+        self.picker = ttk.Combobox(selector, state="readonly", textvariable=self.choice)
+        self.picker.bind("<<ComboboxSelected>>", self.change_shot)
+        self.picker.pack(side="left", expand=True, fill="x")
+        self.label(right, "匹配依据为素材名称和标签，未匹配的句子可手动选片。", size=9, color=MUTED).pack(
+            fill="x", pady=(7, 0))
+        voice_row = tk.Frame(right, bg=PANEL)
+        voice_row.pack(fill="x", pady=(9, 0))
+        self.label(voice_row, "旁白音色", color=MUTED).pack(side="left", padx=(0, 7))
+        self.voice_picker = ttk.Combobox(voice_row, state="readonly", width=25,
+                                         values=tuple(p.VOICE_OPTIONS.values()), textvariable=self.voice_choice)
+        self.voice_picker.bind("<<ComboboxSelected>>", self.change_voice)
+        self.voice_picker.pack(side="left")
+        self.button(voice_row, "配置 MiniMax Key", self.configure_minimax_key).pack(side="right")
+
+        footer = tk.Frame(root, bg=DARK, padx=24, pady=13)
+        footer.grid(row=3, column=0, sticky="ew", pady=(13, 0))
+        self.label(footer, variable=self.output_label, bg=DARK, color="white", bold=True).pack(side="left")
+        self.button(footer, "生成剪映草稿", lambda: self.start_job(True), primary=True).pack(side="right")
+        self.button(footer, "生成旁白与字幕", lambda: self.start_job(False), quiet=True).pack(side="right", padx=8)
+        self.button(footer, "试听旁白", self.listen, quiet=True).pack(side="right")
+        self.button(footer, "打开剪映", self.open_editor, quiet=True).pack(side="right", padx=8)
+        self.button(footer, "输出文件", self.open_output, quiet=True).pack(side="right")
+
+        status = tk.Frame(root, bg=BG, padx=24, pady=6)
+        status.grid(row=4, column=0, sticky="ew")
+        self.status = self.label(status, variable=self.note, bg=BG, color=MUTED, size=9, wraplength=1060, justify="left")
+        self.status.pack(fill="x")
+        self.draft_label = self.label(status, variable=self.draft_option, bg=BG, color=MUTED, size=8)
+        self.draft_label.pack(fill="x")
+
+    def rename(self, *_):
+        if self.busy:
+            return
+        self.project["title"] = self.title.get().strip() or "短视频项目"
+        p.save_session(self.project)
+
+    def change_voice(self, *_):
+        provider = tuple(p.VOICE_OPTIONS)[self.voice_picker.current()]
+        self.project["voice_provider"] = provider
+        p.save_session(self.project)
+        self.prepared = None
+        self.note.set(f"旁白已选用 {p.VOICE_OPTIONS[provider]}。重新生成后即可试听。")
+
+    def configure_minimax_key(self):
+        value = simpledialog.askstring("配置 MiniMax Key", "输入 MiniMax 开放平台的语音 API Key。",
+                                       show="●", parent=self.root)
+        if value is None:
+            return
+        try:
+            minimax_voice.save_key(value)
+        except (ValueError, OSError) as error:
+            self.error(error)
+        except Exception:
+            self.error("无法保存 MiniMax Key。请检查 Windows 凭据管理器。")
+        else:
+            self.prepared = None
+            self.note.set("MiniMax Key 已保存在 Windows 凭据管理器。可以生成旁白与字幕。")
+
+    def selected(self, tree):
+        selection = tree.selection()
+        return int(selection[0]) if selection else None
+
+    def refresh(self):
+        assets = self.project["assets"]
+        rows = self.project["rows"]
+        a, r = self.selected(self.assets), self.selected(self.rows)
+        self.assets.delete(*self.assets.get_children())
+        self.rows.delete(*self.rows.get_children())
+        self.shot_paths = [""] + [asset["path"] for asset in assets]
+        self.shot_labels = ["未选择镜头"] + [f"{i:02d}  {asset['name']}" for i, asset in enumerate(assets, 1)]
+        self.picker.configure(values=self.shot_labels)
+        by_path = {asset["path"]: asset["name"] for asset in assets}
+        for i, asset in enumerate(assets):
+            self.assets.insert("", "end", iid=str(i), values=(asset["name"], f"{asset['seconds']:.2f} 秒"))
+        for i, row in enumerate(rows):
+            self.rows.insert("", "end", iid=str(i), values=(row["line"], by_path.get(row["asset"], "待配镜头")))
+        count = sum(row["asset"] in by_path for row in rows)
+        self.summary.set(f"{len(assets)} 段素材  ·  {len(rows)} 句文案  ·  {count} 句已配镜头")
+        if assets:
+            self.assets.selection_set(str(min(a or 0, len(assets) - 1)))
+        else:
+            self.show_asset()
+        if rows:
+            self.rows.selection_set(str(min(r or 0, len(rows) - 1)))
+        self.show_row()
+        p.save_session(self.project)
+
+    def show_asset(self, *_):
+        index = self.selected(self.assets)
+        if index is None:
+            self.tags.set("")
+            self.poster.configure(image="", text="选中素材后查看预览")
+            return
+        asset = self.project["assets"][index]
+        self.tags.set(asset["tags"])
+        try:
+            self.preview_image = tk.PhotoImage(file=str(p.thumbnail(asset)))
+            self.poster.configure(image=self.preview_image, text="")
+        except (OSError, ValueError, tk.TclError):
+            self.poster.configure(image="", text="无法读取素材预览")
+
+    def show_row(self, *_):
+        index = self.selected(self.rows)
+        path = self.project["rows"][index]["asset"] if index is not None else ""
+        position = self.shot_paths.index(path) if path in self.shot_paths else 0
+        self.choice.set(self.shot_labels[position])
+
+    def change_shot(self, *_):
+        index = self.selected(self.rows)
+        if self.busy or index is None:
+            self.show_row()
+            return
+        chosen = self.picker.current()
+        if chosen < 0:
+            return
+        self.project["rows"][index]["asset"] = self.shot_paths[chosen]
+        self.refresh()
+        self.note.set(f"已更新第 {index + 1} 句的镜头。")
+
+    def demo(self):
+        if (self.project["rows"] or self.project["assets"]) and self.project["title"] != "数控车床试切":
+            if not messagebox.askyesno("载入数控样片", "载入样片会替换工作台当前的文案和素材列表。继续吗？"):
+                return
+        try:
+            sample = p.load_demo()
+            self.project.update(sample)
+            self.title.set(sample["title"])
+            self.refresh()
+            self.note.set("已载入五段实拍和五句文案。点「自动匹配」查看对应镜头。")
+        except (OSError, ValueError) as error:
+            self.error(error)
+
+    def choose_assets(self):
+        paths = filedialog.askopenfilenames(title="导入视频素材", filetypes=[
+            ("视频", " ".join("*" + suffix for suffix in sorted(p.VIDEO_TYPES))), ("全部文件", "*.*")])
+        known = {asset["path"] for asset in self.project["assets"]}
+        added, errors = 0, []
+        for path in paths:
+            try:
+                asset = p.clip_info(path)
+                if asset["path"] not in known:
+                    self.project["assets"].append(asset)
+                    known.add(asset["path"])
+                    added += 1
+            except (ValueError, OSError) as error:
+                errors.append(str(error))
+        if paths:
+            self.refresh()
+            self.note.set(f"导入 {added} 段新素材。给视频加镜头标签可提高匹配准确度。")
+        if errors:
+            self.error("\n".join(errors))
+
+    def choose_copy(self):
+        path = filedialog.askopenfilename(title="导入文案", filetypes=[("文案文本", "*.txt *.md"), ("全部文件", "*.*")])
+        if path:
+            try:
+                self.set_copy(p.read_copy(path))
+            except (ValueError, OSError) as error:
+                self.error(error)
+
+    def edit_copy(self):
+        dialog = tk.Toplevel(self.root, bg=PANEL)
+        dialog.title("编辑旁白文案")
+        dialog.geometry("650x440")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        self.label(dialog, "每行写一个镜头对应的旁白。", color=MUTED, padx=16, pady=11).pack(fill="x")
+        editor = tk.Text(dialog, wrap="word", undo=True, bg="#f5f9f6", fg=INK, relief="flat", padx=10, pady=8)
+        editor.pack(expand=True, fill="both", padx=16)
+        editor.insert("1.0", "\n".join(row["line"] for row in self.project["rows"]))
+        editor.focus_set()
+
+        def save():
+            try:
+                self.set_copy(editor.get("1.0", "end-1c"))
+                dialog.destroy()
+            except ValueError as error:
+                messagebox.showerror("无法保存", str(error), parent=dialog)
+
+        tk.Button(dialog, text="保存文案", command=save, bg=ACCENT, fg=DARK, relief="flat", padx=14, pady=6).pack(
+            side="right", padx=16, pady=12)
+
+    def set_copy(self, text):
+        p.apply_copy(self.project, text)
+        self.refresh()
+        self.note.set(f"已保存 {len(self.project['rows'])} 句文案。")
+
+    def save_tags(self):
+        index = self.selected(self.assets)
+        if index is not None:
+            self.project["assets"][index]["tags"] = self.tags.get().strip()
+            p.save_session(self.project)
+            self.note.set("镜头标签已保存。")
+
+    def play_asset(self):
+        index = self.selected(self.assets)
+        if index is not None:
+            self.open_file(self.project["assets"][index]["path"])
+
+    def match(self):
+        if not self.project["assets"] or not self.project["rows"]:
+            self.note.set("需要先导入素材和文案。")
+            return
+        matched = p.auto_match(self.project)
+        remaining = len(self.project["rows"]) - matched
+        self.refresh()
+        self.note.set(f"已匹配 {matched} 句，可逐句查看或调整。" if not remaining else
+                      f"已匹配 {matched} 句，还有 {remaining} 句需要手动选片。")
+
+    def pick_root(self):
+        current = Path(self.draft_option.get())
+        path = filedialog.askdirectory(title="选择剪映的本地草稿目录",
+                                       initialdir=str(current) if current.is_dir() else None)
+        if path:
+            self.draft_option.set(path)
+            self.project["draft_root"] = path
+            p.save_session(self.project)
+
+    def start_job(self, make_draft):
+        if self.busy:
+            return
+        project = deepcopy(self.project)
+        root = Path(self.draft_option.get())
+        try:
+            stamp = p.signature(project)
+            if make_draft and not root.is_dir():
+                raise ValueError("剪映草稿目录还未建立，请先打开剪映，或选择实际的草稿目录。")
+            if make_draft and importlib.util.find_spec("pyJianYingDraft") is None:
+                raise ValueError("剪映草稿组件缺失，请通过「启动工作台.cmd」启动。")
+        except (ValueError, OSError) as error:
+            self.error(error)
+            return
+        self.busy = True
+        self.last_result = None
+        self.output_label.set("正在处理")
+        self.project_name.configure(state="disabled")
+        self.voice_picker.configure(state="disabled")
+        for button in self.buttons:
+            if button.winfo_exists():
+                button.configure(state="disabled")
+        self.note.set("正在检查素材和文案…")
+
+        def task():
+            def progress(text):
+                self.events.put(("progress", text))
+            try:
+                prepared = self.prepared[1] if self.prepared and self.prepared[0] == stamp else p.prepare(project, progress)
+                self.events.put(("prepared", (stamp, prepared)))
+                result = p.export_draft(project, prepared, root, progress) if make_draft else None
+                self.events.put(("success", (prepared, result)))
+            except Exception as error:
+                self.events.put(("error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def poll(self):
+        try:
+            while True:
+                event, payload = self.events.get_nowait()
+                if event == "progress":
+                    self.note.set(payload)
+                elif event == "prepared":
+                    self.prepared = payload
+                elif event == "success":
+                    prepared, self.last_result = payload
+                    duration = prepared["frames"] / p.FPS
+                    holds = sum(bool(cut.freeze) for cut in prepared["cuts"])
+                    tail = f"；{holds} 段素材补了片尾定格" if holds else ""
+                    if self.last_result:
+                        project = self.last_result
+                        self.project["last_draft"] = project
+                        p.save_session(self.project)
+                        self.output_label.set(f"三轨草稿已生成  ·  {duration:.2f} 秒")
+                        self.note.set(f"{project['name']}。点「打开剪映」进入草稿并人工微调{tail}。")
+                        if project["warning"]:
+                            self.note.set(f"草稿已写入。索引登记提示：{project['warning']}")
+                    else:
+                        self.output_label.set(f"旁白与字幕已生成  ·  {duration:.2f} 秒")
+                        self.note.set(f"可试听 {prepared['voice']} 的旁白，字幕已按镜头时间生成{tail}。")
+                    self.enable_buttons()
+                elif event == "editor_opened":
+                    result, promotions = payload
+                    self.last_result = result
+                    self.project["last_draft"] = result
+                    try:
+                        p.save_session(self.project)
+                    except OSError as error:
+                        self.error(error)
+                    else:
+                        summary = f"已关闭 {'、'.join(promotions)}。" if promotions else ""
+                        self.note.set(f"已打开「{result['name']}」。{summary}请在剪映微调，完成后回来导出。")
+                    self.enable_buttons()
+                elif event == "editor_error":
+                    self.enable_buttons()
+                    self.error(payload)
+                else:
+                    self.output_label.set("生成未完成")
+                    self.enable_buttons()
+                    self.error(payload)
+        except Empty:
+            pass
+        self.root.after(100, self.poll)
+
+    def enable_buttons(self):
+        self.busy = False
+        self.project_name.configure(state="normal")
+        self.voice_picker.configure(state="readonly")
+        for button in self.buttons:
+            if button.winfo_exists():
+                button.configure(state="normal")
+
+    def listen(self):
+        if self.prepared:
+            self.open_file(self.prepared[1]["audio"])
+        else:
+            self.note.set("请先生成旁白与字幕。")
+
+    def open_output(self):
+        if self.prepared:
+            self.open_file(self.prepared[1]["folder"])
+        elif self.project.get("last_draft"):
+            self.open_file(self.project["last_draft"]["output"])
+        else:
+            self.note.set("生成旁白或草稿后即可查看输出文件。")
+
+    def open_editor(self):
+        if self.busy or self.delivery_active:
+            self.note.set("请等待当前操作结束后再打开剪映。")
+            return
+        path = p.known_editor()
+        if not path:
+            self.note.set("请通过 Windows 开始菜单打开剪映专业版。")
+            return
+        result = deepcopy(self.last_result or self.project.get("last_draft"))
+        if not result:
+            try:
+                subprocess.Popen([str(path)], cwd=path.parent)
+            except OSError as error:
+                self.error(error)
+            return
+
+        self.busy = True
+        self.project_name.configure(state="disabled")
+        self.voice_picker.configure(state="disabled")
+        for button in self.buttons:
+            if button.winfo_exists():
+                button.configure(state="disabled")
+        self.note.set("正在打开当前工作台草稿…")
+
+        def task():
+            try:
+                promotions = jianying_export.open_draft(
+                    result, path, Event(), lambda note: self.events.put(("progress", note)))
+                self.events.put(("editor_opened", (result, promotions)))
+            except Exception as error:
+                self.events.put(("editor_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def resume_batch_delivery(self):
+        try:
+            saved = batch.load_checkpoint()
+        except (OSError, ValueError) as error:
+            self.note.set(f"无法读取批量交付记录。{error}")
+            return
+        if saved.get("resume"):
+            self.open_batch_delivery(saved=saved)
+
+    def open_batch_delivery(self, *, saved=None):
+        if self.batch_delivery:
+            self.batch_delivery.window.deiconify()
+            self.batch_delivery.window.lift()
+        elif self.delivery_active or self.busy:
+            self.note.set("请等待当前工作台操作结束。")
+        else:
+            if saved is None:
+                try:
+                    saved = batch.load_checkpoint()
+                except (OSError, ValueError) as error:
+                    self.note.set(f"无法读取批量交付记录。{error}")
+                    return
+            self.batch_delivery = batch.BatchDelivery(self, saved)
+            if saved.get("resume"):
+                self.batch_delivery.start()
+
+    def open_delivery(self, automatic=False):
+        if self.batch_delivery and self.batch_delivery.running:
+            self.open_batch_delivery()
+            return
+        draft = self.project.get("last_draft")
+        if self.delivery_window and self.delivery_window.winfo_exists():
+            if self.delivery_active or draft == self.delivery_draft:
+                self.delivery_window.deiconify()
+                self.delivery_window.lift()
+                if automatic and not self.delivery_active:
+                    self.start_delivery(True)
+                return
+            self.delivery_window.destroy()
+        if not draft:
+            self.note.set("先生成剪映草稿，再交付成片。")
+            return
+        try:
+            base_path = delivery.export_file(draft)
+            path = delivery.last_export_file(base_path, self.project.get("last_export"))
+            receipt = delivery.receipt_for(path)
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return
+
+        window = self.delivery_window = tk.Toplevel(self.root, bg=BG)
+        self.delivery_draft = draft
+        window.title("飞书交付")
+        window.transient(self.root)
+        window.geometry(f"665x350+{max(0, self.root.winfo_rootx() + 30)}+{max(0, self.root.winfo_rooty() + 70)}")
+        window.minsize(565, 315)
+        panel = self.panel(window)
+        panel.pack(fill="both", expand=True, padx=12, pady=12)
+        target = tk.StringVar(value=self.project.get("feishu_folder", ""))
+        export_title = tk.StringVar(value=path.stem)
+        export_folder = tk.StringVar(value=str(path.parent))
+        status = tk.StringVar(value=f"已上传 {receipt['name']}" if receipt else "在剪映完成微调后，点「导出并上传飞书」。")
+        stop = Event()
+        events = Queue()
+        returned_to_workbench = False
+        export_editor_pid = None
+        export_dialog_title = f"导出-{draft['name']}"
+
+        def add_input(label, value, readonly=False):
+            self.label(panel, label, bold=True, size=9).pack(fill="x", pady=(5, 3))
+            entry = ttk.Entry(panel, textvariable=value, state="readonly" if readonly else "normal")
+            entry.pack(fill="x", pady=(0, 6))
+            return entry
+
+        add_input("剪映导出标题", export_title, True)
+        add_input("剪映导出目录", export_folder, True)
+        target_input = add_input("飞书文件夹链接或 ID", target)
+        self.label(panel, variable=status, size=9, color=MUTED, wraplength=555, justify="left").pack(fill="x", pady=8)
+        actions = tk.Frame(panel, bg=PANEL)
+        actions.pack(side="bottom", fill="x", pady=(3, 0))
+
+        def close_delivery():
+            if self.delivery_active:
+                stop.set()
+                status.set("正在停止等待。剪映已开始的导出会在剪映中继续。")
+            else:
+                self.start_delivery = None
+                window.destroy()
+
+        def start(auto):
+            nonlocal returned_to_workbench, export_editor_pid
+            if self.delivery_active:
+                return
+            if self.busy:
+                status.set("请等待当前工作台操作结束。")
+                return
+            if draft != self.project.get("last_draft"):
+                status.set("已有新的剪映草稿。请重新打开「飞书交付」。")
+                return
+            try:
+                token = delivery.folder_token(target.get())
+                self.project["feishu_folder"] = target.get().strip()
+                p.save_session(self.project)
+            except (OSError, ValueError) as error:
+                status.set(str(error))
+                return
+            self.delivery_active = True
+            returned_to_workbench = False
+            export_editor_pid = None
+            stop.clear()
+            target_input.configure(state="disabled")
+            start_button.configure(state="disabled")
+            retry_button.configure(state="disabled")
+            open_button.configure(state="disabled")
+            close_button.configure(text="停止等待")
+            status.set("正在检查剪映导出文件…")
+
+            def task():
+                try:
+                    def progress(text):
+                        events.put(("progress", text))
+                    source = path
+                    promotions = ()
+                    if auto:
+                        render_observed = False
+
+                        def render_started(editor_pid):
+                            nonlocal render_observed
+                            render_observed = True
+                            events.put(("render_started", editor_pid))
+
+                        source, promotions, editor_pid = delivery.render_video(
+                            draft, stop, progress, on_render_started=render_started,
+                            on_target=lambda path: events.put(("export_target", path)),
+                        )
+                        if not render_observed:
+                            render_started(editor_pid)
+                        events.put(("exported", source))
+                    result = delivery.deliver(source, token, stop, progress, draft=draft)
+                    events.put(("done", (result, promotions)))
+                except InterruptedError:
+                    events.put(("error", "已停止等待导出。"))
+                except Exception as error:
+                    events.put(("error", str(error)))
+
+            Thread(target=task, daemon=True).start()
+
+        def update():
+            nonlocal receipt, path, returned_to_workbench, export_editor_pid
+            try:
+                while True:
+                    kind, data = events.get_nowait()
+                    if kind == "progress":
+                        status.set(data)
+                        continue
+                    if kind == "render_started":
+                        if not stop.is_set():
+                            export_editor_pid = data
+                            returned_to_workbench = jianying_export.return_to_workbench(
+                                int(window.frame(), 0), export_editor_pid,
+                            )
+                            status.set("已切回工作台，正在等待剪映成片…" if returned_to_workbench else "剪映已开始导出，正在等待成片…")
+                        continue
+                    if kind == "export_target":
+                        export_title.set(data.stem)
+                        export_folder.set(str(data.parent))
+                        continue
+                    # Jianying can activate its completion window even after rendering in the background.
+                    if kind in ("exported", "done") and export_editor_pid is not None and not stop.is_set():
+                        jianying_export.return_to_workbench(
+                            int(window.frame(), 0), export_editor_pid, editor_title=export_dialog_title,
+                        )
+                    if kind == "exported":
+                        path = data
+                        self.project["last_export"] = str(path)
+                        p.save_session(self.project)
+                        export_title.set(path.stem)
+                        export_folder.set(str(path.parent))
+                        continue
+                    self.delivery_active = False
+                    target_input.configure(state="normal")
+                    start_button.configure(state="normal")
+                    retry_button.configure(state="normal")
+                    close_button.configure(text="关闭")
+                    if kind == "done":
+                        receipt, promotions = data
+                        summary = f"。已关闭 {'、'.join(promotions)}" if promotions else ""
+                        status.set(f"已上传 {receipt['name']}{summary}")
+                        prefix = "剪映开始导出后已切回工作台。" if returned_to_workbench else ""
+                        self.note.set(f"{prefix}飞书交付成功，回执已保存在输出目录。")
+                    else:
+                        export_title.set(path.stem)
+                        export_folder.set(str(path.parent))
+                        status.set(data.splitlines()[0] or "飞书交付未完成。")
+                        self.note.set(status.get())
+                        if "\n" in data:
+                            messagebox.showerror("飞书交付", data, parent=window)
+                    window.lift()
+                    open_button.configure(state="normal" if receipt.get("url") else "disabled")
+            except Empty:
+                pass
+            window.after(100, update)
+
+        self.start_delivery = start
+        start_button = self.button(actions, "导出并上传飞书", lambda: start(True), primary=True, managed=False)
+        start_button.pack(side="right")
+        retry_button = self.button(actions, "上传已有成片", lambda: start(False), managed=False)
+        retry_button.pack(side="right", padx=7)
+        open_button = self.button(actions, "打开飞书成片", lambda: self.open_file(receipt["url"]), managed=False)
+        open_button.pack(side="right", padx=7)
+        open_button.configure(state="normal" if receipt.get("url") else "disabled")
+        close_button = self.button(actions, "关闭", close_delivery, managed=False)
+        close_button.pack(side="left")
+        window.protocol("WM_DELETE_WINDOW", close_delivery)
+        target_input.focus_set()
+        window.after(100, update)
+        if automatic:
+            window.after_idle(lambda: start(True))
+
+    def open_file(self, path):
+        try:
+            os.startfile(str(path))
+        except OSError as error:
+            self.error(error)
+
+    def error(self, error):
+        self.note.set(str(error).splitlines()[0])
+        messagebox.showerror("视频工作台", str(error), parent=self.root)
+
+    def close(self):
+        if self.busy:
+            self.note.set("正在生成，请等待当前操作结束。")
+            return
+        if self.delivery_active:
+            if self.batch_delivery and self.batch_delivery.running:
+                self.batch_delivery.close(self.root.destroy)
+                return
+            self.delivery_window.lift()
+            self.note.set("请先停止飞书交付，或等待上传完成。")
+            return
+        self.root.destroy()
+
+
+def main():
+    import win32api
+    import win32event
+    import winerror
+
+    workspace = hashlib.sha256(os.path.normcase(str(p.ROOT)).encode()).hexdigest()[:16]
+    name = f"Local\\VideoFactory.Workbench.{workspace}"
+    wake = win32event.CreateEvent(None, False, False, name + ".Wake")
+    instance = win32event.CreateMutex(None, False, name)
+    already_running = win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS
+    try:
+        if already_running:
+            win32event.SetEvent(wake)
+            return
+        root = tk.Tk()
+        workbench = Workbench(root)
+        requested = False
+
+        def check_launch():
+            nonlocal requested
+            if win32event.WaitForSingleObject(wake, 0) == win32event.WAIT_OBJECT_0:
+                requested = True
+            if requested and not workbench.busy and not workbench.delivery_active:
+                requested = False
+                root.deiconify()
+                root.lift()
+                root.focus_force()
+            root.after(200, check_launch)
+
+        root.after(200, check_launch)
+        root.mainloop()
+    finally:
+        instance.Close()
+        wake.Close()
+
+
+if __name__ == "__main__":
+    main()

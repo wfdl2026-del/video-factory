@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+from array import array
+import base64
+from collections import defaultdict, deque
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+import uuid
+import wave
+
+from . import minimax_voice
+
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE = ROOT / ".workbench"
+OUTPUT = ROOT / "output" / "workbench"
+DEMO = ROOT / "output" / "cnc-lathe-trial"
+FPS = 30
+SAMPLE_RATE = 48_000
+SAMPLES_PER_FRAME = SAMPLE_RATE // FPS
+VIDEO_TYPES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv"}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DEFAULT_VOICE = "minimax"
+VOICE_OPTIONS = {"minimax": minimax_voice.LABEL, "windows": "Windows 本机语音"}
+
+DEMO_TAGS = (
+    "买数控车床，能不能做，开场",
+    "刀具，切屑，切削",
+    "量具，外径，关键尺寸",
+    "实测值，图纸公差，合格，表盘",
+    "约试切，准备，零件图，材料，公差要求",
+)
+
+
+def run(*args, timeout=120, env=None) -> str:
+    try:
+        result = subprocess.run(
+            [str(arg) for arg in args], capture_output=True, encoding="utf-8", errors="replace",
+            timeout=timeout, creationflags=NO_WINDOW, env=env,
+        )
+    except FileNotFoundError as error:
+        raise ValueError(f"找不到 {args[0]}，请确认它已安装。") from error
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{args[0]} 处理超时，请检查素材后重试。") from error
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise ValueError(f"{args[0]} 处理失败\n{detail[-1500:]}")
+    return result.stdout.strip()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A distinct file allows unrelated project operations to complete independently.
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write_json(temporary, value)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_session():
+    path = STATE / "project.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {"title": "短视频项目", "assets": [], "rows": [], "draft_root": ""}
+
+
+def save_session(project):
+    atomic_json(STATE / "project.json", project)
+
+
+def clip_info(path, tags=""):
+    path = Path(path).resolve(strict=True)
+    if path.suffix.lower() not in VIDEO_TYPES:
+        raise ValueError(f"请选择常见的视频文件：{path.name}")
+    info = json.loads(run(
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", path,
+    ))
+    streams = info.get("streams", [])
+    if not streams:
+        raise ValueError(f"素材没有可读取的视频画面：{path.name}")
+    raw_duration = streams[0].get("duration", info.get("format", {}).get("duration", 0))
+    if raw_duration == "N/A":
+        raw_duration = info.get("format", {}).get("duration", 0)
+    seconds = float(raw_duration)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"无法读取素材时长：{path.name}")
+    return {"path": str(path), "name": path.name, "seconds": seconds, "tags": tags}
+
+
+def thumbnail(asset):
+    path = Path(asset["path"])
+    stat = path.stat()
+    key = hashlib.sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:18]
+    image = STATE / "thumbs" / (key + ".png")
+    if not image.is_file():
+        image.parent.mkdir(parents=True, exist_ok=True)
+        run(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", min(1, asset["seconds"] / 3), "-i", path, "-frames:v", "1",
+            "-vf", "scale=260:174:force_original_aspect_ratio=decrease,pad=260:174:(ow-iw)/2:(oh-ih)/2:color=0x102323",
+            "-threads", "1", image, timeout=20,
+        )
+    return image
+
+
+def parse_copy(text):
+    sentences = [
+        part.strip()
+        for line in text.splitlines()
+        for part in re.split(r"(?<=[。！？!?])\s*(?=[^」』”\"）)])", line.strip())
+        if part.strip()
+    ]
+    if not sentences:
+        raise ValueError("请先输入或导入文案。")
+    if len(sentences) > 40 or any(len(line) > 160 for line in sentences):
+        raise ValueError("请将文案写成 40 句以内，每句最多 160 个字。")
+    return sentences
+
+
+def read_copy(path):
+    raw = Path(path).read_bytes()
+    if len(raw) > 64 * 1024:
+        raise ValueError("文案文件过大，请导入 64 KB 以内的纯文本。")
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("无法读取文案，请保存为 UTF-8 文本后重新导入。")
+
+
+def apply_copy(project, text):
+    old_rows = defaultdict(deque)
+    for row in project["rows"]:
+        old_rows[row["line"]].append(row)
+    project["rows"] = [
+        old_rows[line].popleft() if old_rows[line] else {"line": line, "asset": "", "caption": ""}
+        for line in parse_copy(text)
+    ]
+
+
+def load_demo():
+    assets = sorted((DEMO / "剪映素材").glob("*.mp4"))
+    captions = [
+        "\n".join(block.splitlines()[2:])
+        for block in re.split(r"\n\s*\n", (DEMO / "数控车床试切_字幕.srt").read_text(encoding="utf-8-sig").strip())
+    ]
+    if len(assets) != len(DEMO_TAGS) or len(captions) != len(DEMO_TAGS):
+        raise ValueError("原样片不完整，需要五段剪映素材和对应的字幕文件。")
+    return {
+        "title": "数控车床试切",
+        "assets": [clip_info(path, tags) for path, tags in zip(assets, DEMO_TAGS)],
+        "rows": [{"line": caption.replace("\n", ""), "caption": caption, "asset": ""} for caption in captions],
+    }
+
+
+def auto_match(project):
+    assets = project["assets"]
+    for row in project["rows"]:
+        if row["asset"]:
+            continue
+        text = row["line"].casefold()
+        scores = []
+        for asset in assets:
+            tags = set(re.split(r"[,，、；;|\s]+", asset["tags"].casefold()))
+            tags.update(re.findall(r"[^\W\d_]+", Path(asset["name"]).stem.casefold()))
+            score = sum(len(tag) ** 2 for tag in tags if len(tag) >= 2 and tag in text)
+            scores.append((score, asset["path"]))
+        scores.sort(reverse=True)
+        if scores and scores[0][0] > 0 and (len(scores) == 1 or scores[0][0] > scores[1][0]):
+            row["asset"] = scores[0][1]
+    return sum(bool(row["asset"]) for row in project["rows"])
+
+
+def checked_rows(project):
+    assets = {asset["path"]: asset for asset in project["assets"]}
+    if not project["rows"]:
+        raise ValueError("先导入或输入文案。")
+    result = []
+    for index, row in enumerate(project["rows"], 1):
+        if row["asset"] not in assets:
+            raise ValueError(f"第 {index} 句还没有镜头，请先匹配或手动选片。")
+        asset = assets[row["asset"]]
+        if not Path(asset["path"]).is_file():
+            raise ValueError(f"第 {index} 句的素材已移动：{asset['name']}")
+        result.append((row, asset))
+    return result
+
+
+def format_caption(line):
+    lines = []
+    while len(line) > 15:
+        stops = [index + 1 for index, char in enumerate(line[:15]) if char in "，、；： ,"]
+        split = stops[-1] if stops and stops[-1] >= 6 else 15
+        lines.append(line[:split])
+        line = line[split:].lstrip()
+    return "\n".join(lines + [line])
+
+
+def srt_timestamp(frames):
+    seconds, millis = divmod(round(frames * 1000 / FPS), 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+
+def micros(frames):
+    return round(frames * 1_000_000 / FPS)
+
+
+@dataclass(frozen=True)
+class Cut:
+    asset: dict
+    line: str
+    caption: str
+    start: int
+    end: int
+    freeze: int
+    caption_start: int
+    caption_end: int
+
+
+def voice_provider(project):
+    value = project.get("voice_provider")
+    return value if value in VOICE_OPTIONS else DEFAULT_VOICE
+
+
+def signature(project):
+    return hashlib.sha256(json.dumps({
+        "title": project["title"], "rows": project["rows"],
+        "voice_provider": voice_provider(project),
+        "videos": [(asset["path"], Path(asset["path"]).stat().st_mtime_ns, Path(asset["path"]).stat().st_size)
+                   for _, asset in checked_rows(project)],
+    }, ensure_ascii=False).encode()).hexdigest()
+
+
+def synthesize_windows(requests, scratch):
+    job = scratch / "voice-request.json"
+    write_json(job, {"items": requests})
+    script = (ROOT / "workbench" / "voice.ps1").read_text(encoding="utf-8-sig")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return run(
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+        env={**os.environ, "VIDEO_FACTORY_VOICE_JOB": str(job)}, timeout=180,
+    )
+
+
+def synthesize_minimax(requests, scratch, progress):
+    key = minimax_voice.load_key()
+    if not key:
+        raise ValueError("请先点「配置 MiniMax Key」，或在配音菜单选择 Windows 本机语音。")
+    source = scratch / "minimax-source.wav"
+    for index, request in enumerate(requests, 1):
+        progress(f"MiniMax 正在合成第 {index}/{len(requests)} 句（沉稳高管）…")
+        try:
+            source.write_bytes(minimax_voice.synthesize(request["text"], key))
+            run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
+                "-ac", "1", "-ar", SAMPLE_RATE, "-c:a", "pcm_s16le", request["path"], timeout=30)
+        except ValueError as error:
+            raise ValueError(f"第 {index} 句配音失败。{error}") from None
+    return minimax_voice.LABEL
+
+
+def assemble_narration(pairs, requests, narrator, cloud_voice):
+    cuts = []
+    cursor = 0
+    block = SAMPLE_RATE // 100
+    with wave.open(str(narrator), "wb") as output:
+        output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        for index, ((row, asset), request) in enumerate(zip(pairs, requests), 1):
+            with wave.open(request["path"], "rb") as source:
+                pcm = source.readframes(source.getnframes())
+            samples = array("h")
+            samples.frombytes(pcm)
+            end = next((stop for stop in range(len(samples), 0, -block)
+                        if max(map(abs, samples[max(0, stop - block):stop])) > 180), 0)
+            if not end:
+                raise ValueError(f"第 {index} 句旁白没有可听声音。")
+            source_frames = max(1, round(asset["seconds"] * FPS))
+            clip_start = 0
+            if cloud_voice:
+                first = next((start for start in range(0, end, block)
+                              if max(map(abs, samples[start:start + block])) > 180), 0)
+                clip_start = max(0, first - 2 * block)
+                clip_end = min(end + 8 * block, len(samples))
+                leading = 13 * block
+                trailing = 32 * block if index == len(pairs) else 21 * block
+                duration = math.ceil((leading + clip_end - clip_start + trailing) / SAMPLES_PER_FRAME)
+                caption_start = cursor + max(0, (leading + first - clip_start) // SAMPLES_PER_FRAME - 2)
+                caption_end = min(cursor + duration, cursor + math.ceil(
+                    (leading + end - clip_start + 17 * block) / SAMPLES_PER_FRAME))
+            else:
+                clip_end = min(end + 13 * block, len(samples))
+                leading = 14 * block
+                duration = max(math.ceil((leading + clip_end + 12 * block) / SAMPLES_PER_FRAME),
+                               min(source_frames, FPS * 6))
+                caption_start, caption_end = cursor, cursor + duration
+            output.writeframes(bytes(2 * leading))
+            output.writeframes(pcm[clip_start * 2:clip_end * 2])
+            output.writeframes(bytes(2 * (duration * SAMPLES_PER_FRAME - leading - clip_end + clip_start)))
+            cuts.append(Cut(asset, row["line"], row.get("caption") or format_caption(row["line"]),
+                            cursor, cursor + duration, max(duration - source_frames, 0), caption_start, caption_end))
+            cursor += duration
+    return cuts, cursor
+
+
+def prepare(project, progress):
+    pairs = checked_rows(project)
+    provider = voice_provider(project)
+    cloud_voice = provider == "minimax"
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    run_dir = OUTPUT / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:5])
+    with TemporaryDirectory(prefix=".voice-", dir=OUTPUT) as temporary:
+        scratch = Path(temporary)
+        stage = scratch / "prepared"
+        stage.mkdir()
+        requests = [
+            {"text": row["line"], "path": str(scratch / f"voice-{index:02}.wav")}
+            for index, (row, _) in enumerate(pairs, 1)
+        ]
+        if cloud_voice:
+            voice = synthesize_minimax(requests, scratch, progress)
+        else:
+            progress("正在使用 Windows 本机语音生成旁白…")
+            voice = synthesize_windows(requests, scratch)
+        progress("正在对齐镜头和字幕…")
+        cuts, frames = assemble_narration(pairs, requests, stage / "旁白.wav", cloud_voice)
+        srt = "\n\n".join(
+            f"{i}\n{srt_timestamp(cut.caption_start)} --> {srt_timestamp(cut.caption_end)}\n{cut.caption}"
+            for i, cut in enumerate(cuts, 1)
+        )
+        (stage / "字幕.srt").write_text(srt + "\n", encoding="utf-8-sig")
+        manifest = {
+            "project": project["title"], "voice": voice, "voice_provider": provider, "fps": FPS,
+            "duration": frames / FPS,
+            "clips": [{"text": cut.line, "source": cut.asset["path"], "source_start": 0,
+                       "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
+                       "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end}
+                      for cut in cuts],
+        }
+        if cloud_voice:
+            manifest.update(voice_id=minimax_voice.VOICE_ID, voice_model=minimax_voice.MODEL)
+        write_json(stage / "制作清单.json", manifest)
+        stage.rename(run_dir)
+    return {"folder": run_dir, "audio": run_dir / "旁白.wav", "cuts": cuts, "frames": frames, "voice": voice}
+
+
+def default_draft_root():
+    return Path(os.environ["LOCALAPPDATA"]) / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+
+
+def editor_running():
+    tasks = run("tasklist.exe", "/FI", "IMAGENAME eq JianyingPro.exe", "/FO", "CSV", "/NH", timeout=15)
+    return '"jianyingpro.exe"' in tasks.casefold()
+
+
+def known_editor():
+    choices = [Path(os.environ["LOCALAPPDATA"]) / "JianyingPro" / "Apps" / "JianyingPro.exe"]
+    custom = os.environ.get("VIDEO_WORKBENCH_JIANYING_EXE")
+    if custom:
+        choices.insert(0, Path(custom))
+    return next((path for path in choices if path.is_file()), None)
+
+
+def write_registered_entry(root, entry, output):
+    path = root / "root_meta_info.json"
+    if path.exists():
+        original = path.read_bytes()
+        index = json.loads(original.decode("utf-8-sig"))
+        (output / ".剪映索引备份.json").write_bytes(original)
+    else:
+        original = None
+        index = {"all_draft_store": []}
+    entries = index.setdefault("all_draft_store", [])
+    if not isinstance(entries, list):
+        raise ValueError("剪映的本地草稿索引格式无法识别。")
+    if any(item.get("draft_id") == entry["draft_id"] for item in entries):
+        return
+    if original != (path.read_bytes() if path.exists() else None):
+        raise ValueError("剪映的草稿列表正在变化，稍后重试登记。")
+    entries.insert(0, entry)
+    atomic_json(path, index)
+
+
+def export_draft(project, prepared, root, progress):
+    import pyJianYingDraft as jy
+
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("找不到剪映草稿目录。请先打开剪映一次，或在工作台选择剪映的草稿位置。")
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project["title"]).strip(". ")[:55] or "短视频"
+    name = f"{safe_title}｜工作台 {prepared['folder'].name}"
+    target = root / name
+    run_dir = prepared["folder"]
+    receipt = run_dir / "剪映草稿位置.json"
+    if target.exists():
+        if receipt.is_file():
+            previous = json.loads(receipt.read_text(encoding="utf-8"))
+            if Path(previous["draft"]) == target:
+                return previous
+        raise ValueError(f"草稿目录已存在：{target.name}")
+    plates = []
+    for index, cut in enumerate(prepared["cuts"], 1):
+        progress(f"正在准备镜头 {index}/{len(prepared['cuts'])}…")
+        plate = run_dir / f"镜头-{index:02}.mp4"
+        frame_count = cut.end - cut.start
+        # Keep the original composition and create exact 30 fps clip boundaries.
+        filters = ("scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                   "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,"
+                   f"tpad=stop_mode=clone:stop_duration={frame_count / FPS:.6f}")
+        run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", cut.asset["path"],
+            "-vf", filters, "-frames:v", frame_count, "-an", "-threads", 4, "-c:v", "libx264",
+            "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", plate, timeout=180)
+        plates.append(plate)
+    progress("正在写入剪映画面、旁白和字幕三轨…")
+    # Build outside the visible draft list, then publish the complete folder.
+    stage_root = root / ".video-factory-staging"
+    stage_root.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix='draft-', dir=stage_root) as temporary:
+        staged = Path(temporary) / name
+        script = jy.DraftFolder(str(staged.parent)).create_draft(name, 1080, 1920, fps=FPS)
+        script.append_tracks([
+            jy.TrackSpec(jy.TrackType.video, "画面"),
+            jy.TrackSpec(jy.TrackType.text, "字幕"),
+            jy.TrackSpec(jy.TrackType.audio, "旁白"),
+        ])
+        for plate, cut in zip(plates, prepared["cuts"]):
+            interval = jy.Timerange(micros(cut.start), micros(cut.end) - micros(cut.start))
+            media = jy.VideoMaterial(str(plate), material_name=cut.asset["name"])
+            if interval.duration - media.duration > 1000:
+                raise ValueError(f"生成的镜头时长不足：{cut.asset['name']}")
+            media.duration = max(media.duration, interval.duration)
+            script.add_segment(jy.VideoSegment(media, interval, volume=0), "画面")
+            caption_interval = jy.Timerange(micros(cut.caption_start),
+                                           micros(cut.caption_end) - micros(cut.caption_start))
+            caption = jy.TextSegment(
+                cut.caption, caption_interval, style=jy.TextStyle(size=11, align=1, bold=True),
+                clip_settings=jy.ClipSettings(transform_y=-.68),
+                border=jy.TextBorder(color=(0, 0, 0), width=13.0),
+            )
+            script.add_segment(caption, "字幕")
+        audio = jy.AudioMaterial(str(prepared["audio"]))
+        with wave.open(str(prepared["audio"]), "rb") as pcm:
+            # The metadata reader rounds to milliseconds. Use the actual WAV sample count.
+            audio.duration = round(pcm.getnframes() * 1_000_000 / pcm.getframerate())
+        script.add_segment(jy.AudioSegment(audio, jy.Timerange(0, micros(prepared["frames"]))), "旁白")
+        script.save()
+        content_path = staged / "draft_content.json"
+        content = json.loads(content_path.read_text(encoding="utf-8"))
+        identifier = str(uuid.uuid4()).upper()
+        content["id"] = identifier
+        content["name"] = name
+        for filename in ("draft_content.json", "draft_info.json"):
+            write_json(staged / filename, content)
+        cover = "draft_cover.jpg"
+        run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", plates[0],
+            "-vf", "scale=320:-2", "-frames:v", 1, "-threads", 1, staged / cover)
+        meta_path = staged / "draft_meta_info.json"
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        now = time.time_ns() // 1000
+        metadata.update(
+            draft_id=identifier, draft_name=name, draft_fold_path=target.as_posix(),
+            draft_root_path=root.as_posix(), draft_cover=cover, tm_draft_create=now,
+            tm_draft_modified=now, tm_duration=micros(prepared["frames"]),
+        )
+        material_group = next(group for group in metadata["draft_materials"] if group["type"] == 0)
+        for mode in ("videos", "audios"):
+            for media in content["materials"][mode]:
+                path = Path(media["path"])
+                material_group["value"].append({
+                    "id": media["id"], "type": 0, "file_Path": path.as_posix(), "extra_info": path.name,
+                    "metetype": "video" if mode == "videos" else "music",
+                    "duration": media["duration"], "width": media.get("width", 0), "height": media.get("height", 0),
+                    "create_time": -1, "import_time": -1, "import_time_ms": -1, "item_source": 1, "enter_from": 0,
+                    "roughcut_time_range": {"duration": -1, "start": -1},
+                    "sub_time_range": {"duration": -1, "start": -1},
+                })
+        write_json(meta_path, metadata)
+        staged.rename(target)
+    result = {"name": name, "draft": str(target), "output": str(run_dir),
+              "duration": prepared["frames"] / FPS, "registered": False, "warning": ""}
+    try:
+        if not editor_running():
+            register_existing(result)
+    except (ValueError, OSError) as error:
+        result["warning"] = str(error)
+    atomic_json(receipt, result)
+    return result
+
+
+def register_existing(result):
+    target = Path(result["draft"])
+    run_dir = Path(result["output"])
+    metadata = json.loads((target / "draft_meta_info.json").read_text(encoding="utf-8-sig"))
+    entry = {key: metadata[key] for key in (
+        "draft_name", "draft_id", "draft_fold_path", "draft_root_path", "tm_duration", "tm_draft_create",
+        "tm_draft_modified", "tm_draft_removed", "draft_is_invisible", "draft_new_version", "draft_type",
+    )}
+    entry.update(draft_json_file=(target / "draft_info.json").as_posix(),
+                 draft_cover=(target / "draft_cover.jpg").as_posix(), streaming_edit_draft_ready=True)
+    write_registered_entry(target.parent, entry, run_dir)
+    result["registered"] = True
+    result["warning"] = ""
+    atomic_json(run_dir / "剪映草稿位置.json", result)
