@@ -41,7 +41,7 @@ Section "安装视频工作台"
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}\*"
   DetailPrint "正在准备 FFmpeg 和 FFprobe，首次安装需要联网。"
-  nsExec::ExecToLog '/TIMEOUT=120000 "$INSTDIR\runtime\python.exe" -I -X utf8 -u "$INSTDIR\install_ffmpeg.py"'
+  nsExec::ExecToLog /TIMEOUT=120000 '"$INSTDIR\runtime\python.exe" -I -X utf8 -u "$INSTDIR\install_ffmpeg.py"'
   Pop $0
   ${If} $0 != "0"
     MessageBox MB_ICONSTOP "FFmpeg 安装未完成。请检查网络后重新运行本安装程序。" /SD IDOK
