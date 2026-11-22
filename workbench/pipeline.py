@@ -44,11 +44,11 @@ DEMO_TAGS = (
 )
 
 
-def run(*args, timeout=120, env=None) -> str:
+def run(*args, timeout=120, env=None, input_text=None) -> str:
     try:
         result = subprocess.run(
             [str(arg) for arg in args], capture_output=True, encoding="utf-8", errors="replace",
-            timeout=timeout, creationflags=NO_WINDOW, env=env,
+            timeout=timeout, creationflags=NO_WINDOW, env=env, input=input_text,
         )
     except FileNotFoundError as error:
         raise ValueError(f"找不到 {args[0]}，请确认它已安装。") from error
@@ -169,21 +169,49 @@ def load_demo():
     }
 
 
+def file_revision(path):
+    stat = Path(path).stat()
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def visual_labels(asset):
+    result = asset.get("visual_labels")
+    if result:
+        try:
+            if result["revision"] == file_revision(asset["path"]):
+                return result
+        except OSError:
+            pass
+    return None
+
+
+def effective_tags(asset, visual):
+    if asset["tags"] or asset.get("tags_reviewed"):
+        return asset["tags"]
+    return "，".join(visual["tags"]) if visual else ""
+
+
 def auto_match(project):
-    assets = project["assets"]
+    candidates = []
+    for asset in project["assets"]:
+        if not Path(asset["path"]).is_file():
+            continue
+        text = effective_tags(asset, visual_labels(asset)).casefold()
+        tags = set(re.split(r"[,，、；;|\s]+", text))
+        tags.update(re.findall(r"[^\W\d_]+", Path(asset["name"]).stem.casefold()))
+        candidates.append((asset["path"], {tag for tag in tags if len(tag) >= 2}))
     for row in project["rows"]:
         if row["asset"]:
             continue
         text = row["line"].casefold()
         scores = []
-        for asset in assets:
-            tags = set(re.split(r"[,，、；;|\s]+", asset["tags"].casefold()))
-            tags.update(re.findall(r"[^\W\d_]+", Path(asset["name"]).stem.casefold()))
-            score = sum(len(tag) ** 2 for tag in tags if len(tag) >= 2 and tag in text)
-            scores.append((score, asset["path"]))
+        for path, tags in candidates:
+            score = sum(len(tag) ** 2 for tag in tags if tag in text)
+            scores.append((score, path))
         scores.sort(reverse=True)
         if scores and scores[0][0] > 0 and (len(scores) == 1 or scores[0][0] > scores[1][0]):
             row["asset"] = scores[0][1]
+            row.pop("match_reason", None)
     return sum(bool(row["asset"]) for row in project["rows"])
 
 

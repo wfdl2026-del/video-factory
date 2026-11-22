@@ -10,7 +10,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects
+from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, shot_labels
 
 
 DEPS = p.STATE / "deps"
@@ -53,7 +53,9 @@ class Workbench:
             self.last_result = saved
             self.output_label.set(f"上次草稿  ·  {saved['duration']:.2f} 秒")
         self.tags = tk.StringVar()
+        self.visual_note = tk.StringVar()
         self.choice = tk.StringVar()
+        self.match_note = tk.StringVar()
         self.create_styles()
         self.build()
         self.refresh(save=False)
@@ -160,9 +162,12 @@ class Workbench:
         self.poster.pack(fill="both", expand=True)
         self.label(left, "镜头标签（用逗号隔开）", size=9, color=MUTED).grid(row=3, column=0, sticky="ew", pady=(0, 4))
         ttk.Entry(left, textvariable=self.tags).grid(row=4, column=0, sticky="ew")
+        self.label(left, variable=self.visual_note, size=9, color=MUTED, wraplength=300, justify="left").grid(
+            row=5, column=0, sticky="ew", pady=(5, 0))
         tools = tk.Frame(left, bg=PANEL)
-        tools.grid(row=5, column=0, sticky="ew", pady=(7, 0))
+        tools.grid(row=6, column=0, sticky="ew", pady=(7, 0))
         self.button(tools, "保存标签", self.save_tags).pack(side="left")
+        self.button(tools, "Codex 识别", self.recognize_assets).pack(side="left", padx=6)
         self.button(tools, "播放素材", self.play_asset).pack(side="right")
 
         right = self.panel(body)
@@ -170,7 +175,8 @@ class Workbench:
         row = tk.Frame(right, bg=PANEL)
         row.pack(fill="x", pady=(0, 9))
         self.label(row, "文案与镜头", size=16, bold=True).pack(side="left")
-        self.button(row, "自动匹配", self.match, primary=True).pack(side="right")
+        self.button(row, "Codex 匹配", self.match_visual, primary=True).pack(side="right")
+        self.button(row, "按标签匹配", self.match).pack(side="right", padx=(7, 0))
         self.button(row, "编辑文案", self.edit_copy).pack(side="right", padx=7)
         self.button(row, "导入文案", self.choose_copy).pack(side="right")
         self.rows = self.table(right, ("copy", "shot"), (308, 170), ("旁白文案", "对应镜头"), 6)
@@ -181,7 +187,7 @@ class Workbench:
         self.picker = ttk.Combobox(selector, state="readonly", textvariable=self.choice)
         self.picker.bind("<<ComboboxSelected>>", self.change_shot)
         self.picker.pack(side="left", expand=True, fill="x")
-        self.label(right, "匹配依据为素材名称和标签，未匹配的句子可手动选片。", size=9, color=MUTED).pack(
+        self.label(right, variable=self.match_note, size=9, color=MUTED, wraplength=490, justify="left").pack(
             fill="x", pady=(7, 0))
         voice_row = tk.Frame(right, bg=PANEL)
         voice_row.pack(fill="x", pady=(9, 0))
@@ -403,10 +409,20 @@ class Workbench:
         index = self.selected(self.assets)
         if index is None:
             self.tags.set("")
+            self.visual_note.set("Codex 识别会发送素材的抽样画面。")
             self.poster.configure(image="", text="选中素材后查看预览")
             return
         asset = self.project["assets"][index]
-        self.tags.set(asset["tags"])
+        visual = p.visual_labels(asset)
+        self.tags.set(p.effective_tags(asset, visual))
+        if asset["tags"] or asset.get("tags_reviewed"):
+            self.visual_note.set("已保存手工标签")
+        elif visual and visual["tags"]:
+            self.visual_note.set(f"待复核｜{visual['description']}")
+        elif visual:
+            self.visual_note.set(f"请手填标签｜{visual['description'] or '画面无法确认'}")
+        else:
+            self.visual_note.set("Codex 识别会发送素材的抽样画面。")
         try:
             self.preview_image = tk.PhotoImage(file=str(p.thumbnail(asset)))
             self.poster.configure(image=self.preview_image, text="")
@@ -415,9 +431,15 @@ class Workbench:
 
     def show_row(self, *_):
         index = self.selected(self.rows)
-        path = self.project["rows"][index]["asset"] if index is not None else ""
+        row = self.project["rows"][index] if index is not None else {}
+        path = row.get("asset", "")
         position = self.shot_paths.index(path) if path in self.shot_paths else 0
         self.choice.set(self.shot_labels[position])
+        reason = row.get("match_reason")
+        if reason:
+            self.match_note.set(f"{'画面依据' if path else '素材缺口'}｜{reason}")
+        else:
+            self.match_note.set("Codex 匹配会发送文案和镜头描述。可逐句调整镜头。")
 
     def change_shot(self, *_):
         index = self.selected(self.rows)
@@ -427,7 +449,9 @@ class Workbench:
         chosen = self.picker.current()
         if chosen < 0:
             return
-        self.project["rows"][index]["asset"] = self.shot_paths[chosen]
+        row = self.project["rows"][index]
+        row["asset"] = self.shot_paths[chosen]
+        row.pop("match_reason", None)
         self.refresh()
         self.note.set(f"已更新第 {index + 1} 句的镜头。")
 
@@ -436,7 +460,7 @@ class Workbench:
             sample = p.load_demo()
             project = projects.new_project(sample["title"], self.project) | sample
             self.switch_project(self.library.add(project))
-            self.note.set("已载入五段实拍和五句文案。点「自动匹配」查看对应镜头。")
+            self.note.set("已载入五段实拍和五句文案。点「按标签匹配」查看对应镜头。")
         except (OSError, ValueError) as error:
             self.error(error)
 
@@ -456,7 +480,7 @@ class Workbench:
                 errors.append(str(error))
         if paths:
             self.refresh()
-            self.note.set(f"导入 {added} 段新素材。给视频加镜头标签可提高匹配准确度。")
+            self.note.set(f"导入 {added} 段新素材。可点「Codex 识别」生成镜头标签。")
         if errors:
             self.error("\n".join(errors))
 
@@ -498,9 +522,42 @@ class Workbench:
     def save_tags(self):
         index = self.selected(self.assets)
         if index is not None:
-            self.project["assets"][index]["tags"] = self.tags.get().strip()
+            asset = self.project["assets"][index]
+            asset["tags"] = self.tags.get().strip()
+            asset["tags_reviewed"] = True
             self.save_project()
+            self.visual_note.set("已保存手工标签")
             self.note.set("镜头标签已保存。")
+
+    def recognize_assets(self):
+        if self.busy or self.delivery_active:
+            self.note.set("请等待当前操作结束后再识别素材。")
+            return
+        pending = [asset.copy() for asset in self.project["assets"]
+                   if not asset["tags"] and not asset.get("tags_reviewed") and not p.visual_labels(asset)]
+        if not pending:
+            self.note.set("当前没有待识别素材。可导入新素材，或直接匹配已标注的镜头。")
+            return
+        try:
+            binary = shot_labels.executable()
+        except ValueError as error:
+            self.error(error)
+            return
+        self.visual_save_error = ""
+        self.disable_buttons()
+        self.note.set(f"正在为 {len(pending)} 段素材提取识别画面…")
+
+        def task():
+            try:
+                for start in range(0, len(pending), shot_labels.BATCH_SIZE):
+                    clips = pending[start:start + shot_labels.BATCH_SIZE]
+                    self.events.put(("progress", f"Codex 正在识别第 {start + 1}–{start + len(clips)} 段，共 {len(pending)} 段…"))
+                    self.events.put(("visual_labels", shot_labels.label(binary, clips)))
+                self.events.put(("visual_done", len(pending)))
+            except Exception as error:
+                self.events.put(("visual_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
 
     def play_asset(self):
         index = self.selected(self.assets)
@@ -516,6 +573,38 @@ class Workbench:
         self.refresh()
         self.note.set(f"已匹配 {matched} 句，可逐句查看或调整。" if not remaining else
                       f"已匹配 {matched} 句，还有 {remaining} 句需要手动选片。")
+
+    def match_visual(self):
+        if self.busy or self.delivery_active:
+            self.note.set("请等待当前操作结束后再匹配镜头。")
+            return
+        rows = self.project["rows"]
+        if not rows or not self.project["assets"]:
+            self.note.set("需要先导入素材和文案。")
+            return
+        lines = {index: row["line"] for index, row in enumerate(rows) if not row["asset"]}
+        if not lines:
+            self.note.set("文案均已有镜头。清除某句的现有选择后可重新匹配。")
+            return
+        candidates = shot_labels.matching_candidates(self.project["assets"])
+        if not candidates:
+            self.note.set("还没有带标签的素材。可先点「Codex 识别」或手填标签。")
+            return
+        try:
+            binary = shot_labels.executable()
+        except ValueError as error:
+            self.error(error)
+            return
+        self.disable_buttons()
+        self.note.set(f"Codex 正在为 {len(lines)} 句文案核对镜头…")
+
+        def task():
+            try:
+                self.events.put(("visual_matches", shot_labels.match(binary, lines, candidates)))
+            except Exception as error:
+                self.events.put(("match_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
 
     def pick_root(self):
         current = Path(self.draft_option.get())
@@ -540,14 +629,9 @@ class Workbench:
         except (ValueError, OSError) as error:
             self.error(error)
             return
-        self.busy = True
         self.last_result = None
         self.output_label.set("正在处理")
-        self.project_name.configure(state="disabled")
-        self.voice_picker.configure(state="disabled")
-        for button in self.buttons:
-            if button.winfo_exists():
-                button.configure(state="disabled")
+        self.disable_buttons()
         self.note.set("正在检查素材和文案…")
 
         def task():
@@ -571,6 +655,47 @@ class Workbench:
                     self.note.set(payload)
                 elif event == "prepared":
                     self.prepared = payload
+                elif event == "visual_labels":
+                    assets = self.project["assets"]
+                    self.project["assets"] = [
+                        {**asset, "visual_labels": payload[asset["path"]]} if asset["path"] in payload else asset
+                        for asset in assets
+                    ]
+                    try:
+                        self.save_project()
+                    except OSError as error:
+                        self.project["assets"] = assets
+                        self.visual_save_error = str(error)
+                    self.show_asset()
+                elif event == "visual_done":
+                    self.enable_buttons()
+                    if self.visual_save_error:
+                        self.error(f"部分识别结果未能保存。{self.visual_save_error}")
+                    else:
+                        self.note.set(f"已识别 {payload} 段。可复核标签，或点「Codex 匹配」找对应镜头。")
+                elif event == "visual_error":
+                    self.enable_buttons()
+                    self.error(f"镜头识别未完成。{self.visual_save_error or payload}")
+                elif event == "visual_matches":
+                    self.enable_buttons()
+                    previous = self.project["rows"]
+                    rows = previous.copy()
+                    for index, (path, reason) in payload.items():
+                        rows[index] = {**rows[index], "asset": path, "match_reason": reason}
+                    self.project["rows"] = rows
+                    try:
+                        self.refresh()
+                    except OSError as error:
+                        self.project["rows"] = previous
+                        self.refresh(save=False)
+                        self.error(error)
+                    else:
+                        matched = sum(bool(path) for path, _ in payload.values())
+                        remaining = len(payload) - matched
+                        self.note.set(f"新增匹配 {matched} 句，{remaining} 句素材不足。请逐句核对依据。")
+                elif event == "match_error":
+                    self.enable_buttons()
+                    self.error(f"镜头匹配未完成。{payload}")
                 elif event == "success":
                     prepared, self.last_result = payload
                     duration = prepared["frames"] / p.FPS
@@ -611,6 +736,14 @@ class Workbench:
             pass
         self.root.after(100, self.poll)
 
+    def disable_buttons(self):
+        self.busy = True
+        self.project_name.configure(state="disabled")
+        self.voice_picker.configure(state="disabled")
+        for button in self.buttons:
+            if button.winfo_exists():
+                button.configure(state="disabled")
+
     def enable_buttons(self):
         self.busy = False
         self.project_name.configure(state="normal")
@@ -648,12 +781,7 @@ class Workbench:
                 self.error(error)
             return
 
-        self.busy = True
-        self.project_name.configure(state="disabled")
-        self.voice_picker.configure(state="disabled")
-        for button in self.buttons:
-            if button.winfo_exists():
-                button.configure(state="disabled")
+        self.disable_buttons()
         self.note.set("正在打开当前工作台草稿…")
 
         def task():
@@ -923,7 +1051,7 @@ class Workbench:
 
     def close(self):
         if self.busy:
-            self.note.set("正在生成，请等待当前操作结束。")
+            self.note.set("正在处理，请等待当前操作结束。")
             return
         if self.delivery_active:
             if self.batch_delivery and self.batch_delivery.running:
