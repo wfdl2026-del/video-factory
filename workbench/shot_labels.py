@@ -88,7 +88,7 @@ def contact_sheet(shots, folder):
     draw = ImageDraw.Draw(sheet)
     for row, (identifier, asset) in enumerate(shots.items()):
         for column, fraction in enumerate((0.15, 0.5, 0.8)):
-            seconds = min(asset["seconds"] * fraction, max(0.0, asset["seconds"] - 0.05))
+            seconds = asset.get("sample_start", 0) + min(asset["seconds"] * fraction, max(0.0, asset["seconds"] - 0.05))
             frame = folder / "frame.jpg"
             frame.unlink(missing_ok=True)
             p.run(
@@ -131,6 +131,7 @@ def ask(binary, folder, schema, prompt, image=None):
     schema_path = folder / "schema.json"
     p.write_json(schema_path, schema)
     result = folder / "result.json"
+    result.unlink(missing_ok=True)
     options = ["--image", image] if image else []
     p.run(
         binary, "--ask-for-approval", "never", "exec", "--sandbox", "read-only",

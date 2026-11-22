@@ -4,13 +4,15 @@ import importlib.util
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import shutil
 import site
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import archive, batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
+from . import archive, batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, quick_video, segments, shot_labels
 from .archive_desk import ArchiveDesk
 from .copy_desk import CopyDesk
 from .review_desk import ReviewDesk
@@ -114,6 +116,8 @@ class Workbench:
         return tree
 
     def build(self):
+        from .quick_home import QuickHome
+
         root = self.root
         root.title("视频工作台")
         root.configure(bg=BG)
@@ -121,12 +125,22 @@ class Workbench:
         root.minsize(990, 690)
         root.option_add("*Font", (FONT, 10))
         root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        self.advanced = tk.Frame(root, bg=BG)
+        self.build_advanced(self.advanced)
+        self.home = QuickHome(self, root, (BG, PANEL, DARK, INK, MUTED))
+        self.home.topic.set(self.project.get("quick_topic", ""))
+        self.home.sync_result()
+        self.show_home()
+
+    def build_advanced(self, root):
+        root.columnconfigure(0, weight=1)
         root.rowconfigure(2, weight=1)
 
         header = tk.Frame(root, bg=DARK, padx=24, pady=16)
         header.grid(row=0, column=0, sticky="ew")
         self.label(header, "视频工作台", size=22, color="white", bg=DARK, bold=True).pack(side="left")
-        self.label(header, "剪映专业版", size=11, color="#c4d4cb", bg=DARK).pack(side="left", padx=20)
+        self.button(header, "返回首页", self.show_home, quiet=True).pack(side="left", padx=12)
         self.button(header, "项目列表", self.open_projects, quiet=True).pack(side="right")
         if (p.DEMO / "剪映素材").is_dir():
             self.button(header, "载入数控样片", self.demo, quiet=True).pack(side="right", padx=(8, 0))
@@ -229,6 +243,44 @@ class Workbench:
         self.draft_label = self.label(status, variable=self.draft_option, bg=BG, color=MUTED, size=8)
         self.draft_label.pack(fill="x")
 
+    def show_home(self):
+        self.advanced.grid_remove()
+        self.home.frame.grid(row=0, column=0, sticky="nsew")
+
+    def show_advanced(self):
+        self.save_topic()
+        self.home.player.stop()
+        self.home.frame.grid_remove()
+        self.advanced.grid(row=0, column=0, sticky="nsew")
+
+    def save_topic(self):
+        if self.busy or self.switching_project:
+            return
+        topic = self.home.topic.get().strip()
+        if topic != self.project.get("quick_topic", ""):
+            self.project["quick_topic"] = topic
+            self.save_project()
+
+    def open_quick_settings(self):
+        window = tk.Toplevel(self.root, bg=BG)
+        window.title("设置")
+        window.transient(self.root)
+        window.grab_set()
+        panel = self.panel(window)
+        panel.pack(fill="both", expand=True, padx=10, pady=10)
+        row = ttk.Frame(panel)
+        row.pack(fill="x")
+        self.label(row, "旁白音色").pack(side="left", padx=(0, 8))
+        voice = ttk.Combobox(row, state="readonly", values=tuple(p.VOICE_OPTIONS.values()),
+                             textvariable=self.voice_choice, width=26)
+        voice.bind("<<ComboboxSelected>>", self.change_voice)
+        voice.pack(side="left")
+        self.button(panel, "配置 MiniMax Key", self.configure_minimax_key, managed=False).pack(anchor="w", pady=8)
+        self.button(panel, "选择剪映草稿目录", self.pick_root, managed=False).pack(anchor="w")
+        self.label(panel, variable=self.draft_option, color=MUTED, wraplength=400).pack(fill="x", pady=8)
+        self.button(panel, "打开制作工具", lambda: (window.destroy(), self.show_advanced()),
+                    managed=False).pack(anchor="w")
+
     def rename(self, *_):
         if self.busy or self.switching_project:
             return
@@ -247,6 +299,7 @@ class Workbench:
         self.switching_project = True
         try:
             self.title.set(self.project["title"])
+            self.home.topic.set(self.project.get("quick_topic", ""))
             self.voice_choice.set(p.VOICE_OPTIONS[p.voice_provider(self.project)])
             self.draft_option.set(self.project.get("draft_root") or str(p.default_draft_root()))
         finally:
@@ -256,6 +309,8 @@ class Workbench:
         self.assets.selection_remove(*self.assets.selection())
         self.rows.selection_remove(*self.rows.selection())
         self.refresh(save=False)
+        self.home.sync_result()
+        self.home.status.set("")
         self.note.set(f"已打开项目「{self.project['title']}」。")
 
     def open_projects(self):
@@ -295,12 +350,13 @@ class Workbench:
         if legacy:
             draft_picker.current(0)
         for identifier, record in self.library.entries.items():
-            receipt = receipts[identifier] = projects.latest_receipt(record.get("last_draft"))
+            receipt = receipts[identifier] = (record.get("quick_delivery")
+                                               or projects.latest_receipt(record.get("last_draft")))
             row_count = len(record["rows"])
             matches = sum(bool(row["asset"]) for row in record["rows"])
             run = projects.draft_run(record)
             state = ("已交付" if receipt else "已加入队列" if run in queued else "待交付" if projects.draft_exists(record)
-                     else "草稿缺失" if run else "编辑中")
+                     else "已生成视频" if quick_video.existing_result(record) else "草稿缺失" if run else "编辑中")
             table.insert("", "end", iid=identifier, values=(record["title"], f"{matches} / {row_count}", state))
 
         def selected():
@@ -427,6 +483,7 @@ class Workbench:
         self.show_row()
         if save:
             self.save_project()
+        self.home.sync_assets()
 
     def show_asset(self, *_):
         index = self.selected(self.assets)
@@ -512,6 +569,7 @@ class Workbench:
         if paths:
             self.refresh()
             self.note.set(f"导入 {added} 段新素材。可点「Codex 识别」生成镜头标签。")
+            self.home.status.set("素材已就绪。填一句想讲什么，再点「生成视频」。" if self.project["assets"] else "")
         if errors:
             self.error("\n".join(errors))
 
@@ -825,14 +883,173 @@ class Workbench:
 
         Thread(target=task, daemon=True).start()
 
+    def start_quick_video(self):
+        if self.busy or self.delivery_active:
+            return
+        topic = self.home.topic.get().strip()
+        if not self.project["assets"]:
+            self.home.status.set("请先导入实拍视频，可以一次选多个。")
+            return
+        if not topic or len(topic) > 240:
+            self.home.status.set("请用一句话填写想讲的内容，最多 240 字。")
+            self.home.entry.focus_set()
+            return
+        try:
+            self.save_topic()
+            self.home.player.stop()
+        except (ValueError, OSError) as error:
+            self.error(error)
+            return
+        project = deepcopy(self.project)
+        self.disable_buttons()
+        self.home.status.set("正在读取实拍素材…")
+
+        def task():
+            try:
+                result, prepared = quick_video.make(project, topic, lambda note: self.events.put(("progress", note)))
+                project.update(quick_result=result, quick_delivery={})
+                self.events.put(("quick_success", (project, prepared)))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def accept_quick_video(self, project, prepared):
+        previous = self.project.copy()
+        self.project.update(project)
+        try:
+            self.save_project()
+        except OSError:
+            self.project.clear()
+            self.project.update(previous)
+            raise
+        self.prepared = (prepared["signature"], prepared)
+        self.switching_project = True
+        try:
+            self.title.set(project["title"])
+            self.voice_choice.set(p.VOICE_OPTIONS[p.voice_provider(project)])
+        finally:
+            self.switching_project = False
+        self.refresh(save=False)
+        self.home.sync_result()
+        self.home.status.set(f"视频已生成，可以播放和保存 MP4。旁白 · {prepared['voice']}")
+
+    def save_quick_video(self):
+        result = quick_video.existing_result(self.project)
+        if not result:
+            return
+        target = filedialog.asksaveasfilename(title="保存 MP4", defaultextension=".mp4",
+                                              initialfile=quick_video.save_name(result), filetypes=[("MP4 视频", "*.mp4")])
+        if not target:
+            return
+        target = Path(target)
+        source = Path(result["video"])
+        try:
+            if target.resolve() != source.resolve():
+                with TemporaryDirectory(prefix=".video-workbench-", dir=target.parent) as scratch:
+                    temporary = Path(scratch) / "video.mp4"
+                    shutil.copyfile(source, temporary)
+                    temporary.replace(target)
+        except OSError as error:
+            self.error(error)
+        else:
+            self.home.status.set(f"已保存 MP4 · {target.name}")
+
+    def edit_quick_in_jianying(self):
+        result = quick_video.existing_result(self.project)
+        if not result or self.busy:
+            return
+        root = Path(self.draft_option.get())
+        if not root.is_dir():
+            self.error("请在设置中选择已安装剪映的草稿目录。")
+            return
+        project = deepcopy(self.project)
+        self.home.player.stop()
+        self.disable_buttons()
+        self.home.status.set("正在准备剪映草稿…")
+
+        def task():
+            try:
+                prepared = quick_video.prepared_result(project, result)
+                draft = p.export_draft(project, prepared, root, lambda note: self.events.put(("progress", note)))
+                self.events.put(("quick_draft", draft))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def open_quick_delivery(self):
+        result = quick_video.existing_result(self.project)
+        if not result or self.busy or self.delivery_active:
+            return
+        value = simpledialog.askstring("交付飞书", "输入这条视频要上传到的飞书文件夹链接。",
+                                       initialvalue=self.project.get("feishu_folder", ""), parent=self.root)
+        if not value:
+            return
+        try:
+            target = delivery.folder_token(value)
+            self.project["feishu_folder"] = value.strip()
+            self.save_project()
+            self.home.player.stop()
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return
+        self.disable_buttons()
+        self.home.status.set("正在上传已预览的 MP4…")
+
+        def task():
+            try:
+                video = Path(result["video"])
+                receipt = delivery.receipt_for(video)
+                if (receipt.get("folder_token") != target or not receipt.get("file_token")
+                        or receipt.get("sha256") != p.file_hash(video)):
+                    receipt = delivery.deliver(video, target, Event(),
+                                               lambda note: self.events.put(("progress", note)),
+                                               title=Path(quick_video.save_name(result)).stem)
+                self.events.put(("quick_delivered", receipt))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
     def poll(self):
         try:
             while True:
                 event, payload = self.events.get_nowait()
                 if event == "progress":
                     self.note.set(payload)
+                    if not self.advanced.winfo_ismapped():
+                        self.home.status.set(payload)
                 elif event == "prepared":
                     self.prepared = payload
+                elif event == "quick_success":
+                    self.enable_buttons()
+                    try:
+                        self.accept_quick_video(*payload)
+                    except (OSError, ValueError) as error:
+                        self.error(error)
+                elif event == "quick_draft":
+                    self.enable_buttons()
+                    self.last_result = self.project["last_draft"] = payload
+                    try:
+                        self.save_project()
+                    except OSError as error:
+                        self.error(error)
+                    else:
+                        self.home.status.set("剪映草稿已生成，正在打开…")
+                        self.open_editor()
+                elif event == "quick_delivered":
+                    self.enable_buttons()
+                    self.project["quick_delivery"] = payload
+                    try:
+                        self.save_project()
+                    except OSError as error:
+                        self.error(error)
+                    else:
+                        self.home.status.set(f"飞书已交付 · {payload['name']}")
+                elif event == "quick_error":
+                    self.enable_buttons()
+                    self.error(payload)
                 elif event == "visual_labels":
                     assets = self.project["assets"]
                     self.project["assets"] = [
@@ -902,6 +1119,7 @@ class Workbench:
                     else:
                         summary = f"已关闭 {'、'.join(promotions)}。" if promotions else ""
                         self.note.set(f"已打开「{result['name']}」。{summary}请在剪映微调，完成后回来导出。")
+                        self.home.status.set("已在剪映打开草稿。原 MP4 可在这里播放和保存。")
                     self.enable_buttons()
                 elif event == "editor_error":
                     self.enable_buttons()
@@ -916,6 +1134,7 @@ class Workbench:
 
     def disable_buttons(self):
         self.busy = True
+        self.home.entry.configure(state="disabled")
         self.project_name.configure(state="disabled")
         self.voice_picker.configure(state="disabled")
         for button in self.buttons:
@@ -924,6 +1143,7 @@ class Workbench:
 
     def enable_buttons(self):
         self.busy = False
+        self.home.entry.configure(state="normal")
         self.project_name.configure(state="normal")
         self.voice_picker.configure(state="readonly")
         for button in self.buttons:
@@ -1245,6 +1465,8 @@ class Workbench:
 
     def error(self, error):
         self.note.set(str(error).splitlines()[0])
+        if not self.advanced.winfo_ismapped():
+            self.home.status.set(self.note.get())
         messagebox.showerror("视频工作台", str(error), parent=self.root)
 
     def close(self):
@@ -1257,6 +1479,12 @@ class Workbench:
                 return
             self.delivery_window.lift()
             self.note.set("请先停止飞书交付，或等待上传完成。")
+            return
+        try:
+            self.save_topic()
+            self.home.player.stop()
+        except (OSError, ValueError) as error:
+            self.error(error)
             return
         self.root.destroy()
 

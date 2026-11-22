@@ -270,7 +270,7 @@ def upload_video(binary, snapshot, target, name, stop, progress):
                 raise InterruptedError from error
 
 
-def deliver(path, target, stop, progress, *, draft=None):
+def deliver(path, target, stop, progress, *, draft=None, title=None):
     binary = lark_binary()
     if not path.exists():
         progress("等待剪映导出 MP4…")
@@ -282,7 +282,7 @@ def deliver(path, target, stop, progress, *, draft=None):
             raise ValueError("导出文件在校验期间发生了变化。请等剪映导出完成后重试。")
         with snapshot.open("rb") as media:
             digest = hashlib.file_digest(media, "sha256").hexdigest()
-        name = f"{path.stem}-{digest[:10]}.mp4"
+        name = f"{title or path.stem}-{digest[:10]}.mp4"
         file_token, url = upload_video(binary, snapshot, target, name, stop, progress)
         receipt = {"file_token": file_token, "url": url, "folder_token": target,
                    "name": name, "source": str(path), "sha256": digest, "bytes": stamp[0]}

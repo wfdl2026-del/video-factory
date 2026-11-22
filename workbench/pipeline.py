@@ -44,11 +44,11 @@ DEMO_TAGS = (
 )
 
 
-def run(*args, timeout=120, env=None, input_text=None) -> str:
+def run(*args, timeout=120, env=None, input_text=None, cwd=None) -> str:
     try:
         result = subprocess.run(
             [str(arg) for arg in args], capture_output=True, encoding="utf-8", errors="replace",
-            timeout=timeout, creationflags=NO_WINDOW, env=env, input=input_text,
+            timeout=timeout, creationflags=NO_WINDOW, env=env, input=input_text, cwd=cwd,
         )
     except FileNotFoundError as error:
         raise ValueError(f"找不到 {args[0]}，请确认它已安装。") from error
@@ -440,7 +440,32 @@ def same_narration(pairs, voice_key, runs):
     return None
 
 
-def prepare(project, progress, previous_folder=None):
+def fit_duration(cuts, frames, audio, bounds):
+    lower, upper = bounds
+    seconds = frames / FPS
+    if lower <= seconds <= upper:
+        return cuts, frames
+    # Nudge narration tempo only when necessary, preserving caption and cut alignment.
+    target = round((lower + 1 if seconds < lower else upper - 1) * FPS)
+    tempo = frames / target
+    if not 0.80 <= tempo <= 1.25:
+        raise ValueError("自动文案的配音时长偏离 20–30 秒。请用一句话聚焦一个主题后重新生成。")
+    staged = audio.with_name("旁白调速.wav")
+    run("ffmpeg", "-v", "error", "-y", "-i", audio,
+        "-af", f"atempo={tempo:.8f},apad,atrim=end_sample={target * SAMPLES_PER_FRAME}", staged)
+    staged.replace(audio)
+
+    def scale(frame):
+        return round(frame * target / frames)
+
+    fitted = [Cut(cut.asset, cut.line, cut.caption, scale(cut.start), scale(cut.end),
+                  max(0, scale(cut.end) - scale(cut.start) - round(cut.asset["seconds"] * FPS)),
+                  scale(cut.caption_start), max(scale(cut.caption_start) + 1, scale(cut.caption_end)))
+              for cut in cuts]
+    return fitted, target
+
+
+def prepare(project, progress, previous_folder=None, *, duration_bounds=None):
     pairs = checked_rows(project)
     provider = voice_provider(project)
     profile = voice_profile(provider)
@@ -473,6 +498,10 @@ def prepare(project, progress, previous_folder=None):
             requests, reuse["speech_synthesized"], voice = cached_speech(pairs, profile, scratch, progress)
             progress("正在对齐镜头和字幕…")
             cuts, frames = assemble_narration(pairs, requests, audio, provider == "minimax")
+        if duration_bounds and not duration_bounds[0] <= frames / FPS <= duration_bounds[1]:
+            cuts, frames = fit_duration(cuts, frames, audio, duration_bounds)
+            subtitles.unlink(missing_ok=True)
+            reuse["narration"] = reuse["subtitles"] = ""
         if not subtitles.is_file():
             srt = "\n\n".join(
                 f"{i}\n{srt_timestamp(cut.caption_start)} --> {srt_timestamp(cut.caption_end)}\n{cut.caption}"
@@ -596,23 +625,8 @@ def write_registered_entry(root, entry, output):
     atomic_json(path, index)
 
 
-def export_draft(project, prepared, root, progress):
-    import pyJianYingDraft as jy
-
-    root = Path(root).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError("找不到剪映草稿目录。请先打开剪映一次，或在工作台选择剪映的草稿位置。")
-    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project["title"]).strip(". ")[:55] or "短视频"
-    name = f"{safe_title}｜工作台 {prepared['folder'].name}"
-    target = root / name
+def render_plates(prepared, progress):
     run_dir = prepared["folder"]
-    receipt = run_dir / "剪映草稿位置.json"
-    if target.exists():
-        if receipt.is_file():
-            previous = json.loads(receipt.read_text(encoding="utf-8"))
-            if Path(previous["draft"]) == target:
-                return previous
-        raise ValueError(f"草稿目录已存在：{target.name}")
     manifest_path = run_dir / "制作清单.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     old_plates = {
@@ -625,6 +639,10 @@ def export_draft(project, prepared, root, progress):
         progress(f"正在准备镜头 {index}/{len(prepared['cuts'])}…")
         plate = run_dir / f"镜头-{index:02}.mp4"
         item = manifest["clips"][index - 1]
+        if item.get("video_hash") and plate.is_file() and file_hash(plate) == item["video_hash"]:
+            plates.append(plate)
+            reused_video.append(index)
+            continue
         previous_plate, expected_hash = old_plates.get(item["video_key"], (None, None))
         if previous_plate and previous_plate.is_file() and file_hash(previous_plate) == expected_hash:
             shutil.copyfile(previous_plate, plate)
@@ -644,6 +662,27 @@ def export_draft(project, prepared, root, progress):
         plates.append(plate)
     manifest["production"]["reuse"]["video"] = reused_video
     atomic_json(manifest_path, manifest)
+    return plates
+
+
+def export_draft(project, prepared, root, progress):
+    import pyJianYingDraft as jy
+
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("找不到剪映草稿目录。请先打开剪映一次，或在工作台选择剪映的草稿位置。")
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project["title"]).strip(". ")[:55] or "短视频"
+    name = f"{safe_title}｜工作台 {prepared['folder'].name}"
+    target = root / name
+    run_dir = prepared["folder"]
+    receipt = run_dir / "剪映草稿位置.json"
+    if target.exists():
+        if receipt.is_file():
+            previous = json.loads(receipt.read_text(encoding="utf-8"))
+            if Path(previous["draft"]) == target:
+                return previous
+        raise ValueError(f"草稿目录已存在：{target.name}")
+    plates = render_plates(prepared, progress)
     progress("正在写入剪映画面、旁白和字幕三轨…")
     # Build outside the visible draft list, then publish the complete folder.
     stage_root = root / ".video-factory-staging"
