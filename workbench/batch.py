@@ -6,7 +6,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import ttk
 
-from . import delivery, jianying_export, pipeline as p
+from . import archive, delivery, jianying_export, pipeline as p
 
 
 def load_checkpoint():
@@ -309,6 +309,21 @@ class BatchDelivery:
                     self.save_checkpoint(order, target, resume=True)
 
                 self.events.put(("row", (key, "正在交付")))
+                if archive.read(draft):
+                    def render_final(source, submit):
+                        progress(f"正在打开「{draft['name']}」…")
+                        jianying_export.open_draft(draft, executable, self.stop, progress)
+                        _, promotions, editor_pid = delivery.render_video(
+                            draft, self.stop, progress, on_render_started=focus, source=source,
+                            on_submit=submit, wait_stop=self.wait_stop,
+                        )
+                        focus(editor_pid)
+                        return promotions
+
+                    receipt, _, _ = archive.deliver(draft, folder, self.wait_stop, progress, render=render_final)
+                    self.events.put(("exported", (key, Path(receipt["source"]))))
+                    self.events.put(("delivered", (key, receipt)))
+                    continue
                 if job.get("submitted"):
                     progress("正在接续上次提交的导出…")
                     source = delivery.complete_render(job["source"], self.wait_stop, progress)

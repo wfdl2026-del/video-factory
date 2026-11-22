@@ -8,7 +8,7 @@ from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
 import webbrowser
 
-from . import pipeline as p, projects
+from . import archive, pipeline as p, projects
 
 
 ISSUES = {"": "未标记", "reshoot": "待补拍", "revise": "需修改", "resolved": "已处理"}
@@ -73,6 +73,7 @@ class ReviewDesk:
         self.status = app.label(header, "", bold=True, size=13)
         self.status.pack(side="left", fill="x", expand=True)
         self.button(header, "生成草稿", self.generate, side="right")
+        self.button(header, "定稿归档", self.finalize, side="right")
         self.button(header, "通过当前草稿", self.approve, side="right", primary=True)
         table_frame = ttk.Frame(panel)
         table_frame.pack(fill="x", pady=(0, 7))
@@ -261,3 +262,16 @@ class ReviewDesk:
     def generate(self):
         self.window.destroy()
         self.app.start_job(True)
+
+    def finalize(self):
+        try:
+            if state(self.project) != "审片通过":
+                raise ValueError("请先通过当前草稿的审片。")
+            version = projects.draft_run(self.project)
+            record = archive.finalize(self.project["last_draft"], self.project["production_reviews"][version],
+                                      self.project.get("copy_pool", []))
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return None
+        self.message.configure(text=f"已定稿归档 · {len(record['shots'])} 个镜头各计一次。")
+        return record

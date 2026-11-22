@@ -10,7 +10,8 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
+from . import archive, batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
+from .archive_desk import ArchiveDesk
 from .copy_desk import CopyDesk
 from .review_desk import ReviewDesk
 
@@ -186,6 +187,7 @@ class Workbench:
         self.label(row, "文案与镜头", size=16, bold=True).pack(side="left")
         self.button(row, "业务资料与文案池", self.open_copy_desk).pack(side="right")
         self.button(row, "制作与审片", self.open_review_desk).pack(side="right", padx=7)
+        self.button(row, "交付归档", lambda: ArchiveDesk(self)).pack(side="right")
         row = tk.Frame(right, bg=PANEL)
         row.pack(fill="x", pady=(0, 7))
         self.button(row, "Codex 匹配", self.match_visual, primary=True).pack(side="right")
@@ -1026,8 +1028,13 @@ class Workbench:
             self.open_batch_delivery()
             return
         draft = self.project.get("last_draft")
+        try:
+            finalized = archive.read(draft) if draft else None
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return
         if self.delivery_window and self.delivery_window.winfo_exists():
-            if self.delivery_active or draft == self.delivery_draft:
+            if self.delivery_active or (draft, bool(finalized)) == self.delivery_draft:
                 self.delivery_window.deiconify()
                 self.delivery_window.lift()
                 if automatic and not self.delivery_active:
@@ -1040,14 +1047,15 @@ class Workbench:
         try:
             base_path = delivery.export_file(draft)
             latest = projects.latest_receipt(draft)
-            path = delivery.last_export_file(base_path, self.project.get("last_export") or latest.get("source"))
+            path = (Path(finalized["export_path"]) if finalized else
+                    delivery.last_export_file(base_path, self.project.get("last_export") or latest.get("source")))
             receipt = delivery.receipt_for(path)
         except (OSError, ValueError) as error:
             self.error(error)
             return
 
         window = self.delivery_window = tk.Toplevel(self.root, bg=BG)
-        self.delivery_draft = draft
+        self.delivery_draft = (draft, bool(finalized))
         window.title("飞书交付")
         window.transient(self.root)
         window.geometry(f"665x350+{max(0, self.root.winfo_rootx() + 30)}+{max(0, self.root.winfo_rooty() + 70)}")
@@ -1096,6 +1104,9 @@ class Workbench:
                 status.set("已有新的剪映草稿。请重新打开「飞书交付」。")
                 return
             try:
+                if bool(archive.read(draft)) != bool(finalized):
+                    status.set("当前草稿已定稿。请重新打开「飞书交付」以使用定稿成片目录。")
+                    return
                 token = delivery.folder_token(target.get())
                 self.project["feishu_folder"] = target.get().strip()
                 self.save_project()
@@ -1117,9 +1128,8 @@ class Workbench:
                 try:
                     def progress(text):
                         events.put(("progress", text))
-                    source = path
-                    promotions = ()
-                    if auto:
+
+                    def render(source=None, submitted=None):
                         render_observed = False
 
                         def render_started(editor_pid):
@@ -1127,15 +1137,26 @@ class Workbench:
                             render_observed = True
                             events.put(("render_started", editor_pid))
 
-                        source, promotions, editor_pid = delivery.render_video(
+                        rendered, promotions, editor_pid = delivery.render_video(
                             draft, stop, progress, on_render_started=render_started,
                             on_target=lambda path: events.put(("export_target", path)),
+                            source=source, on_submit=submitted,
                         )
                         if not render_observed:
                             render_started(editor_pid)
-                        events.put(("exported", source))
-                    result = delivery.deliver(source, token, stop, progress, draft=draft)
-                    events.put(("done", (result, promotions)))
+                        events.put(("exported", rendered))
+                        return rendered, promotions
+
+                    if finalized:
+                        result, promotions, reused = archive.deliver(
+                            draft, token, stop, progress,
+                            render=(lambda source, submit: render(source, submit)[1]) if auto else None,
+                        )
+                    else:
+                        source, promotions = render() if auto else (path, ())
+                        result = delivery.deliver(source, token, stop, progress, draft=draft)
+                        reused = False
+                    events.put(("done", (result, promotions, reused)))
                 except InterruptedError:
                     events.put(("error", "已停止等待导出。"))
                 except Exception as error:
@@ -1181,11 +1202,12 @@ class Workbench:
                     retry_button.configure(state="normal")
                     close_button.configure(text="关闭")
                     if kind == "done":
-                        receipt, promotions = data
+                        receipt, promotions, reused = data
                         summary = f"。已关闭 {'、'.join(promotions)}" if promotions else ""
-                        status.set(f"已上传 {receipt['name']}{summary}")
+                        status.set(f"{'已复用飞书回执' if reused else '已上传'} · {receipt['name']}{summary}")
                         prefix = "剪映开始导出后已切回工作台。" if returned_to_workbench else ""
-                        self.note.set(f"{prefix}飞书交付成功，回执已保存在输出目录。")
+                        self.note.set(f"{prefix}已沿用本版飞书成片。" if reused else
+                                      f"{prefix}飞书交付成功，回执已保存在输出目录。")
                     else:
                         export_title.set(path.stem)
                         export_folder.set(str(path.parent))

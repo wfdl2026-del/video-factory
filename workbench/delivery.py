@@ -109,8 +109,8 @@ def complete_render(source, stop, progress, *, alternates=None):
     return source
 
 
-def render_video(draft, stop, progress, *, on_render_started, on_target=None, on_submit=None, wait_stop=None):
-    source = new_export_file(export_file(draft))
+def render_video(draft, stop, progress, *, on_render_started, on_target=None, on_submit=None, wait_stop=None, source=None):
+    source = source or new_export_file(export_file(draft))
     alternates = export_alternates(source)
     if any(candidate.exists() for candidate in alternates):
         raise ValueError("剪映导出文件名已存在，请重试创建新的成片版本。")
@@ -177,21 +177,24 @@ def lark(binary, cwd, *args, timeout=35):
     return response["data"]
 
 
-def find_uploaded(binary, cwd, token, name):
+def folder_files(binary, cwd, token):
     params = {"folder_token": token, "page_size": 100}
     seen = set()
     while True:
         page = lark(binary, cwd, "files", "list", "--params", json.dumps(params))
-        for item in (page.get("files") or []):
-            if item.get("type") == "file" and item.get("name") == name:
-                return item
+        yield from (page.get("files") or [])
         if not page.get("has_more"):
-            return None
+            return
         next_page = page.get("next_page_token")
         if not next_page or next_page in seen:
             raise ValueError("飞书返回的文件夹分页信息不完整，请重试。")
         seen.add(next_page)
         params["page_token"] = next_page
+
+
+def find_uploaded(binary, cwd, token, name):
+    return next((item for item in folder_files(binary, cwd, token)
+                 if item.get("type") == "file" and item.get("name") == name), None)
 
 
 def file_stamp(path):
@@ -227,8 +230,8 @@ def wait_for_video(path, stop, timeout=900, alternates=()):
 
 
 @contextmanager
-def upload_lock(output):
-    with (output / ".feishu-upload.lock").open("a+b") as handle:
+def upload_lock(output, name=".feishu-upload.lock"):
+    with (output / name).open("a+b") as handle:
         handle.seek(0)
         try:
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
