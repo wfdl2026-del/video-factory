@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import delivery, pipeline as p
+from . import delivery, pipeline as p, segments
 
 
 class Projects:
@@ -91,7 +91,19 @@ def restore_project(draft, previous):
     for cut in manifest["clips"]:
         source = cut["source"]
         if source not in assets:
-            assets[source] = p.clip_info(source)
+            if origin := cut.get("origin"):
+                original = origin["path"]
+                if original not in assets and Path(original).is_file():
+                    assets[original] = {**p.clip_info(original), "source_only": True}
+                if Path(source).is_file():
+                    assets[source] = {**p.clip_info(source), "origin": origin,
+                                      "name": cut.get("clip_name") or segments.name_for(origin)}
+                else:
+                    if original not in assets or p.file_revision(original) != origin["revision"]:
+                        raise ValueError(f"缺少镜头片段，原片不可用于重建：{original}")
+                    assets[source] = segments.cut(assets[original], origin["start_ms"], origin["end_ms"])
+            else:
+                assets[source] = p.clip_info(source)
         rows.append({"line": cut["text"], "caption": p.format_caption(cut["text"]), "asset": assets[source]["path"]})
     receipt = latest_receipt(draft)
     return {

@@ -194,11 +194,12 @@ def effective_tags(asset, visual):
 def auto_match(project):
     candidates = []
     for asset in project["assets"]:
-        if not Path(asset["path"]).is_file():
+        if asset.get("source_only") or not Path(asset["path"]).is_file():
             continue
         text = effective_tags(asset, visual_labels(asset)).casefold()
         tags = set(re.split(r"[,，、；;|\s]+", text))
-        tags.update(re.findall(r"[^\W\d_]+", Path(asset["name"]).stem.casefold()))
+        if not asset.get("origin"):
+            tags.update(re.findall(r"[^\W\d_]+", Path(asset["name"]).stem.casefold()))
         candidates.append((asset["path"], {tag for tag in tags if len(tag) >= 2}))
     for row in project["rows"]:
         if row["asset"]:
@@ -377,16 +378,25 @@ def prepare(project, progress):
         manifest = {
             "project": project["title"], "voice": voice, "voice_provider": provider, "fps": FPS,
             "duration": frames / FPS,
-            "clips": [{"text": cut.line, "source": cut.asset["path"], "source_start": 0,
-                       "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
-                       "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end}
-                      for cut in cuts],
+            "clips": [manifest_clip(cut) for cut in cuts],
         }
         if cloud_voice:
             manifest.update(voice_id=minimax_voice.VOICE_ID, voice_model=minimax_voice.MODEL)
         write_json(stage / "制作清单.json", manifest)
         stage.rename(run_dir)
     return {"folder": run_dir, "audio": run_dir / "旁白.wav", "cuts": cuts, "frames": frames, "voice": voice}
+
+
+def manifest_clip(cut):
+    record = {"text": cut.line, "source": cut.asset["path"], "source_start": 0,
+              "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
+              "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end}
+    if origin := cut.asset.get("origin"):
+        used_frames = cut.end - cut.start - cut.freeze
+        used_end = min(origin["end_ms"], origin["start_ms"] + round(used_frames * 1000 / FPS))
+        record.update(clip_name=cut.asset["name"], origin=origin,
+                      original_used_start_ms=origin["start_ms"], original_used_end_ms=used_end)
+    return record
 
 
 def default_draft_root():

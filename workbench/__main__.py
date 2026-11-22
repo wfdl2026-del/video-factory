@@ -10,7 +10,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, shot_labels
+from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
 
 
 DEPS = p.STATE / "deps"
@@ -53,6 +53,8 @@ class Workbench:
             self.last_result = saved
             self.output_label.set(f"上次草稿  ·  {saved['duration']:.2f} 秒")
         self.tags = tk.StringVar()
+        self.only_segments = tk.BooleanVar(value=False)
+        self.origin_note = tk.StringVar()
         self.visual_note = tk.StringVar()
         self.choice = tk.StringVar()
         self.match_note = tk.StringVar()
@@ -152,6 +154,9 @@ class Workbench:
         row.grid(row=0, column=0, sticky="ew", pady=(0, 9))
         self.label(row, "素材库", size=16, bold=True).pack(side="left")
         self.button(row, "导入素材", self.choose_assets).pack(side="right")
+        self.button(row, "片段区间", self.open_segment_editor).pack(side="right", padx=6)
+        ttk.Checkbutton(row, text="仅片段", variable=self.only_segments,
+                        command=lambda: self.refresh(save=False)).pack(side="left", padx=(6, 0))
         self.assets = self.table(left, ("file", "time"), (220, 56), ("素材", "时长"), 3, layout_row=1)
         self.assets.bind("<<TreeviewSelect>>", self.show_asset)
 
@@ -160,12 +165,14 @@ class Workbench:
         preview.pack_propagate(False)
         self.poster = tk.Label(preview, bg="#132928", fg="#b9ccc5", text="选中素材后查看预览")
         self.poster.pack(fill="both", expand=True)
-        self.label(left, "镜头标签（用逗号隔开）", size=9, color=MUTED).grid(row=3, column=0, sticky="ew", pady=(0, 4))
-        ttk.Entry(left, textvariable=self.tags).grid(row=4, column=0, sticky="ew")
+        self.label(left, variable=self.origin_note, size=9, color=MUTED, wraplength=300, justify="left").grid(
+            row=3, column=0, sticky="ew", pady=(0, 4))
+        self.label(left, "镜头标签（用逗号隔开）", size=9, color=MUTED).grid(row=4, column=0, sticky="ew", pady=(0, 4))
+        ttk.Entry(left, textvariable=self.tags).grid(row=5, column=0, sticky="ew")
         self.label(left, variable=self.visual_note, size=9, color=MUTED, wraplength=300, justify="left").grid(
-            row=5, column=0, sticky="ew", pady=(5, 0))
+            row=6, column=0, sticky="ew", pady=(5, 0))
         tools = tk.Frame(left, bg=PANEL)
-        tools.grid(row=6, column=0, sticky="ew", pady=(7, 0))
+        tools.grid(row=7, column=0, sticky="ew", pady=(7, 0))
         self.button(tools, "保存标签", self.save_tags).pack(side="left")
         self.button(tools, "Codex 识别", self.recognize_assets).pack(side="left", padx=6)
         self.button(tools, "播放素材", self.play_asset).pack(side="right")
@@ -386,17 +393,25 @@ class Workbench:
         self.assets.delete(*self.assets.get_children())
         self.rows.delete(*self.rows.get_children())
         self.shot_paths = [""] + [asset["path"] for asset in assets]
-        self.shot_labels = ["未选择镜头"] + [f"{i:02d}  {asset['name']}" for i, asset in enumerate(assets, 1)]
+        self.shot_labels = ["未选择镜头"] + [
+            f"{i:02d}  {'原片 · ' if asset.get('source_only') else ''}{asset['name']}"
+            for i, asset in enumerate(assets, 1)
+        ]
         self.picker.configure(values=self.shot_labels)
         by_path = {asset["path"]: asset["name"] for asset in assets}
+        visible = []
         for i, asset in enumerate(assets):
-            self.assets.insert("", "end", iid=str(i), values=(asset["name"], f"{asset['seconds']:.2f} 秒"))
+            if self.only_segments.get() and not asset.get("origin"):
+                continue
+            visible.append(i)
+            name = f"原片 · {asset['name']}" if asset.get("source_only") else asset["name"]
+            self.assets.insert("", "end", iid=str(i), values=(name, f"{asset['seconds']:.2f} 秒"))
         for i, row in enumerate(rows):
             self.rows.insert("", "end", iid=str(i), values=(row["line"], by_path.get(row["asset"], "待配镜头")))
         count = sum(row["asset"] in by_path for row in rows)
         self.summary.set(f"{len(assets)} 段素材  ·  {len(rows)} 句文案  ·  {count} 句已配镜头")
-        if assets:
-            self.assets.selection_set(str(min(a or 0, len(assets) - 1)))
+        if visible:
+            self.assets.selection_set(str(a if a in visible else visible[0]))
         else:
             self.show_asset()
         if rows:
@@ -409,13 +424,21 @@ class Workbench:
         index = self.selected(self.assets)
         if index is None:
             self.tags.set("")
+            self.origin_note.set("")
             self.visual_note.set("Codex 识别会发送素材的抽样画面。")
             self.poster.configure(image="", text="选中素材后查看预览")
             return
         asset = self.project["assets"][index]
+        origin = asset.get("origin")
+        self.origin_note.set(
+            f"原片 {Path(origin['path']).name} · {segments.timecode(origin['start_ms'])}–{segments.timecode(origin['end_ms'])}"
+            if origin else ("原片 · 可继续切段" if asset.get("source_only") else "可用「片段区间」从素材中切取镜头。")
+        )
         visual = p.visual_labels(asset)
         self.tags.set(p.effective_tags(asset, visual))
-        if asset["tags"] or asset.get("tags_reviewed"):
+        if asset.get("source_only"):
+            self.visual_note.set("自动匹配使用已切的镜头片段。")
+        elif asset["tags"] or asset.get("tags_reviewed"):
             self.visual_note.set("已保存手工标签")
         elif visual and visual["tags"]:
             self.visual_note.set(f"待复核｜{visual['description']}")
@@ -484,6 +507,134 @@ class Workbench:
         if errors:
             self.error("\n".join(errors))
 
+    def open_segment_editor(self):
+        index = self.selected(self.assets)
+        if index is None or self.busy or self.delivery_active:
+            self.note.set("请选择一段素材，或等待当前操作结束后再切段。")
+            return
+        asset = self.project["assets"][index]
+        try:
+            source = segments.original(asset)
+        except (OSError, ValueError) as error:
+            self.error(error)
+            return
+        dialog = tk.Toplevel(self.root, bg=PANEL)
+        dialog.title("片段区间")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        panel = self.panel(dialog)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(1, weight=1)
+        total = segments.duration_ms(source)
+        origin = asset.get("origin")
+        timing = (("开始", origin["start_ms"] if origin else 0),
+                  ("结束", origin["end_ms"] if origin else min(4000, total)))
+        self.label(panel, source["name"], bold=True, wraplength=440, justify="left").grid(
+            row=0, column=0, columnspan=2, sticky="ew")
+        self.label(panel, f"原片时长 {segments.timecode(total)}", size=9, color=MUTED).grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(4, 10))
+        entries = []
+        for row, (label, value) in enumerate(timing, 2):
+            self.label(panel, label).grid(row=row, column=0, padx=(0, 12), pady=4)
+            entry = ttk.Entry(panel, width=27)
+            entry.insert(0, segments.timecode(value))
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            entries.append(entry)
+        status = self.label(panel, "输入秒数或时间码，预览后可保存到镜头库。", color=MUTED,
+                            wraplength=440, justify="left")
+        status.grid(row=4, column=0, columnspan=2, sticky="ew", pady=9)
+        controls = tk.Frame(panel, bg=PANEL)
+        controls.grid(row=5, column=0, columnspan=2, sticky="ew")
+        buttons = []
+
+        def submit(mode):
+            try:
+                start_ms, end_ms = segments.interval(source, entries[0].get(), entries[1].get())
+            except ValueError as error:
+                status.configure(text=str(error))
+                return
+            self.disable_buttons()
+            for button in buttons:
+                button.configure(state="disabled")
+            status.configure(text="FFmpeg 正在准备这个区间…")
+            results = Queue()
+
+            def task():
+                try:
+                    results.put((segments.cut(source, start_ms, end_ms), ""))
+                except Exception as error:
+                    results.put((None, str(error)))
+
+            def complete():
+                try:
+                    clip, error = results.get_nowait()
+                except Empty:
+                    dialog.after(100, complete)
+                    return
+                self.enable_buttons()
+                for button in buttons:
+                    button.configure(state="normal")
+                if error:
+                    status.configure(text=error)
+                    return
+                if mode == "preview":
+                    self.open_file(clip["path"])
+                    status.configure(text="已打开区间预览，可继续调整。")
+                    return
+                try:
+                    self.store_segment(clip, index if mode == "replace" else None)
+                except (OSError, ValueError) as error:
+                    status.configure(text=str(error))
+                    return
+                dialog.destroy()
+
+            Thread(target=task, daemon=True).start()
+            dialog.after(100, complete)
+
+        def action(label, mode, primary=False):
+            button = self.button(controls, label, lambda: submit(mode), primary=primary, managed=False)
+            button.pack(side="left", padx=(0, 7))
+            buttons.append(button)
+
+        action("预览区间", "preview")
+        action("保存调整" if origin else "加入镜头库", "replace" if origin else "add", primary=True)
+        if origin:
+            action("另存为片段", "add")
+        dialog.protocol("WM_DELETE_WINDOW", lambda: dialog.destroy() if not self.busy else None)
+
+    def store_segment(self, clip, replacing=None):
+        previous_assets, previous_rows = self.project["assets"], self.project["rows"]
+        path = clip["path"]
+        original = clip["origin"]["path"]
+        position = next((i for i, asset in enumerate(previous_assets) if asset["path"] == path), None)
+        assets = [{**asset, "source_only": True} if asset["path"] == original else asset
+                  for asset in previous_assets]
+        rows = previous_rows
+        if replacing is not None and position != replacing:
+            if position is not None:
+                raise ValueError("镜头库已存在这个区间，可直接选用该片段。")
+            old = assets[replacing]["path"]
+            assets[replacing] = clip
+            position = replacing
+            rows = [{**row, "asset": path, "match_reason": ""} if row["asset"] == old else row
+                    for row in previous_rows]
+        elif position is None:
+            position = len(assets)
+            assets.append(clip)
+        self.project["assets"], self.project["rows"] = assets, rows
+        try:
+            self.save_project()
+        except OSError:
+            self.project["assets"], self.project["rows"] = previous_assets, previous_rows
+            raise
+        self.refresh(save=False)
+        self.assets.selection_set(str(position))
+        self.assets.see(str(position))
+        note = "已保存片段，可识别和匹配。"
+        if replacing is not None and position == replacing and previous_assets[replacing]["path"] != path:
+            note = "区间已更新，请复核使用该片段的文案，并重新识别标签。"
+        self.note.set(note)
+
     def choose_copy(self):
         path = filedialog.askopenfilename(title="导入文案", filetypes=[("文案文本", "*.txt *.md"), ("全部文件", "*.*")])
         if path:
@@ -534,7 +685,8 @@ class Workbench:
             self.note.set("请等待当前操作结束后再识别素材。")
             return
         pending = [asset.copy() for asset in self.project["assets"]
-                   if not asset["tags"] and not asset.get("tags_reviewed") and not p.visual_labels(asset)]
+                   if not asset.get("source_only") and not asset["tags"]
+                   and not asset.get("tags_reviewed") and not p.visual_labels(asset)]
         if not pending:
             self.note.set("当前没有待识别素材。可导入新素材，或直接匹配已标注的镜头。")
             return

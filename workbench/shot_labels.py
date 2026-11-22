@@ -159,7 +159,7 @@ def label(binary, assets):
 def matching_candidates(assets):
     candidates = {}
     for index, asset in enumerate(assets, 1):
-        if not Path(asset["path"]).is_file():
+        if asset.get("source_only") or not Path(asset["path"]).is_file():
             continue
         visual = p.visual_labels(asset)
         tags = p.effective_tags(asset, visual)
