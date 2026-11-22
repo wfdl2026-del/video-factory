@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, segments, shot_labels
 from .copy_desk import CopyDesk
+from .review_desk import ReviewDesk
 
 
 DEPS = p.STATE / "deps"
@@ -184,6 +185,7 @@ class Workbench:
         row.pack(fill="x", pady=(0, 9))
         self.label(row, "文案与镜头", size=16, bold=True).pack(side="left")
         self.button(row, "业务资料与文案池", self.open_copy_desk).pack(side="right")
+        self.button(row, "制作与审片", self.open_review_desk).pack(side="right", padx=7)
         row = tk.Frame(right, bg=PANEL)
         row.pack(fill="x", pady=(0, 7))
         self.button(row, "Codex 匹配", self.match_visual, primary=True).pack(side="right")
@@ -653,6 +655,12 @@ class Workbench:
             return None
         return CopyDesk(self)
 
+    def open_review_desk(self):
+        if self.busy or self.delivery_active:
+            self.note.set("请等待当前操作结束后再审片。")
+            return None
+        return ReviewDesk(self)
+
     def edit_copy(self):
         dialog = tk.Toplevel(self.root, bg=PANEL)
         dialog.title("编辑旁白文案")
@@ -795,12 +803,18 @@ class Workbench:
         self.output_label.set("正在处理")
         self.disable_buttons()
         self.note.set("正在检查素材和文案…")
+        previous = self.prepared
 
         def task():
             def progress(text):
                 self.events.put(("progress", text))
             try:
-                prepared = self.prepared[1] if self.prepared and self.prepared[0] == stamp else p.prepare(project, progress)
+                if (previous and previous[0] == stamp and previous[1]["audio"].is_file()
+                        and (previous[1]["folder"] / "字幕.srt").is_file()
+                        and (previous[1]["folder"] / "制作清单.json").is_file()):
+                    prepared = previous[1]
+                else:
+                    prepared = p.prepare(project, progress, previous[1]["folder"] if previous else None)
                 self.events.put(("prepared", (stamp, prepared)))
                 result = p.export_draft(project, prepared, root, progress) if make_draft else None
                 self.events.put(("success", (prepared, result)))

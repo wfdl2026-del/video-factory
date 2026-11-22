@@ -104,7 +104,8 @@ def restore_project(draft, previous):
                     assets[source] = segments.cut(assets[original], origin["start_ms"], origin["end_ms"])
             else:
                 assets[source] = p.clip_info(source)
-        row = {"line": cut["text"], "caption": p.format_caption(cut["text"]), "asset": assets[source]["path"]}
+        row = {"line": cut["text"], "caption": cut.get("caption") or p.format_caption(cut["text"]),
+               "asset": assets[source]["path"]}
         if "copy_review" in cut:
             row["copy_review"] = cut["copy_review"]
         rows.append(row)

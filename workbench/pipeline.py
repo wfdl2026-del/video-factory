@@ -269,13 +269,28 @@ def voice_provider(project):
     return value if value in VOICE_OPTIONS else DEFAULT_VOICE
 
 
+def digest(data):
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def file_hash(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def voice_profile(provider):
+    if provider == "minimax":
+        return [provider, minimax_voice.VOICE_ID, minimax_voice.MODEL, SAMPLE_RATE]
+    return [provider, file_hash(ROOT / "workbench" / "voice.ps1"), SAMPLE_RATE]
+
+
 def signature(project):
-    return hashlib.sha256(json.dumps({
-        "title": project["title"], "rows": project["rows"],
-        "voice_provider": voice_provider(project),
-        "videos": [(asset["path"], Path(asset["path"]).stat().st_mtime_ns, Path(asset["path"]).stat().st_size)
-                   for _, asset in checked_rows(project)],
-    }, ensure_ascii=False).encode()).hexdigest()
+    pairs = checked_rows(project)
+    return digest({
+        "title": project["title"], "voice": voice_profile(voice_provider(project)),
+        "rows": [[row["line"], row.get("caption") or format_caption(row["line"]), row.get("copy_review"),
+                  asset["path"], asset.get("origin"), file_revision(asset["path"])] for row, asset in pairs],
+    })
 
 
 def synthesize_windows(requests, scratch):
@@ -304,6 +319,45 @@ def synthesize_minimax(requests, scratch, progress):
         except ValueError as error:
             raise ValueError(f"第 {index} 句配音失败。{error}") from None
     return minimax_voice.LABEL
+
+
+def wav_length(path):
+    try:
+        with wave.open(str(path), "rb") as audio:
+            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, SAMPLE_RATE):
+                return audio.getnframes()
+    except (OSError, EOFError, wave.Error):
+        pass
+    return 0
+
+
+def cached_speech(pairs, profile, scratch, progress):
+    provider = profile[0]
+    folder = STATE / "speech"
+    folder.mkdir(parents=True, exist_ok=True)
+    requests, missing = [], {}
+    for row, _ in pairs:
+        text = row["line"]
+        target = folder / (digest([profile, text]) + ".wav")
+        requests.append({"text": text, "path": str(target)})
+        if target not in missing and not wav_length(target):
+            missing[target] = {"text": text, "path": str(scratch / f"speech-{len(missing):02}.wav")}
+    jobs = list(missing.values())
+    voice = VOICE_OPTIONS[provider]
+    if jobs:
+        if provider == "minimax":
+            voice = synthesize_minimax(jobs, scratch, progress)
+        else:
+            progress(f"Windows 本机语音正在合成 {len(jobs)} 句新旁白…")
+            voice = synthesize_windows(jobs, scratch)
+        for target, request in missing.items():
+            path = Path(request["path"])
+            if not wav_length(path):
+                raise ValueError("新合成的旁白不是可用的 WAV 文件。")
+            path.replace(target)
+    else:
+        progress("沿用已合成的逐句旁白…")
+    return requests, len(jobs), voice
 
 
 def assemble_narration(pairs, requests, narrator, cloud_voice):
@@ -349,48 +403,104 @@ def assemble_narration(pairs, requests, narrator, cloud_voice):
     return cuts, cursor
 
 
-def prepare(project, progress):
+def earlier_runs(project, previous_folder):
+    last = (project.get("last_draft") or {}).get("output")
+    for folder in dict.fromkeys(Path(path) for path in (previous_folder, last) if path):
+        try:
+            manifest = json.loads((folder / "制作清单.json").read_text(encoding="utf-8-sig"))
+            if manifest.get("production") and manifest["fps"] == FPS:
+                yield folder, manifest
+        except (OSError, ValueError, KeyError):
+            continue
+
+
+def same_narration(pairs, voice_key, runs):
+    for folder, manifest in runs:
+        production = manifest["production"]
+        if production.get("voice_key") != voice_key:
+            continue
+        records = manifest["clips"]
+        if [item["text"] for item in records] != [row["line"] for row, _ in pairs]:
+            continue
+        cursor = 0
+        cuts = []
+        for (row, asset), item in zip(pairs, records, strict=True):
+            start, end = item["start_frame"], item["end_frame"]
+            subtitle_start, subtitle_end = item["caption_start_frame"], item["caption_end_frame"]
+            if start != cursor or not start <= subtitle_start < subtitle_end <= end:
+                break
+            cuts.append(Cut(asset, row["line"], row.get("caption") or format_caption(row["line"]), start, end,
+                            max(end - start - max(1, round(asset["seconds"] * FPS)), 0),
+                            subtitle_start, subtitle_end))
+            cursor = end
+        audio = folder / "旁白.wav"
+        if (len(cuts) == len(pairs) and wav_length(audio) == cursor * SAMPLES_PER_FRAME
+                and file_hash(audio) == production.get("audio_hash")):
+            return folder, manifest, cuts, cursor
+    return None
+
+
+def prepare(project, progress, previous_folder=None):
     pairs = checked_rows(project)
     provider = voice_provider(project)
-    cloud_voice = provider == "minimax"
+    profile = voice_profile(provider)
+    voice_key = digest([profile, [row["line"] for row, _ in pairs]])
+    subtitle_key = digest([row.get("caption") or format_caption(row["line"]) for row, _ in pairs])
+    stamp = signature(project)
+    earlier = list(earlier_runs(project, previous_folder))
+    reusable = same_narration(pairs, voice_key, earlier)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     run_dir = OUTPUT / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:5])
     with TemporaryDirectory(prefix=".voice-", dir=OUTPUT) as temporary:
         scratch = Path(temporary)
         stage = scratch / "prepared"
         stage.mkdir()
-        requests = [
-            {"text": row["line"], "path": str(scratch / f"voice-{index:02}.wav")}
-            for index, (row, _) in enumerate(pairs, 1)
-        ]
-        if cloud_voice:
-            voice = synthesize_minimax(requests, scratch, progress)
+        audio, subtitles = stage / "旁白.wav", stage / "字幕.srt"
+        reuse = {"narration": "", "subtitles": "", "speech_synthesized": 0}
+        if reusable:
+            folder, previous, cuts, frames = reusable
+            voice = previous["voice"]
+            previous = previous["production"]
+            shutil.copyfile(folder / audio.name, audio)
+            reuse["narration"] = folder.name
+            old_srt = folder / subtitles.name
+            if (previous.get("subtitle_key") == subtitle_key and old_srt.is_file()
+                    and file_hash(old_srt) == previous.get("subtitle_hash")):
+                shutil.copyfile(old_srt, subtitles)
+                reuse["subtitles"] = folder.name
+            progress("沿用上一版的旁白与时间轴…")
         else:
-            progress("正在使用 Windows 本机语音生成旁白…")
-            voice = synthesize_windows(requests, scratch)
-        progress("正在对齐镜头和字幕…")
-        cuts, frames = assemble_narration(pairs, requests, stage / "旁白.wav", cloud_voice)
-        srt = "\n\n".join(
-            f"{i}\n{srt_timestamp(cut.caption_start)} --> {srt_timestamp(cut.caption_end)}\n{cut.caption}"
-            for i, cut in enumerate(cuts, 1)
-        )
-        (stage / "字幕.srt").write_text(srt + "\n", encoding="utf-8-sig")
+            requests, reuse["speech_synthesized"], voice = cached_speech(pairs, profile, scratch, progress)
+            progress("正在对齐镜头和字幕…")
+            cuts, frames = assemble_narration(pairs, requests, audio, provider == "minimax")
+        if not subtitles.is_file():
+            srt = "\n\n".join(
+                f"{i}\n{srt_timestamp(cut.caption_start)} --> {srt_timestamp(cut.caption_end)}\n{cut.caption}"
+                for i, cut in enumerate(cuts, 1)
+            )
+            subtitles.write_text(srt + "\n", encoding="utf-8-sig")
         manifest = {
             "project": project["title"], "voice": voice, "voice_provider": provider, "fps": FPS,
             "duration": frames / FPS,
             "clips": [manifest_clip(cut, row) for cut, (row, _) in zip(cuts, pairs, strict=True)],
+            "production": {"signature": stamp, "voice_key": voice_key, "subtitle_key": subtitle_key,
+                           "audio_hash": file_hash(audio), "subtitle_hash": file_hash(subtitles), "reuse": reuse},
         }
-        if cloud_voice:
+        if provider == "minimax":
             manifest.update(voice_id=minimax_voice.VOICE_ID, voice_model=minimax_voice.MODEL)
         write_json(stage / "制作清单.json", manifest)
         stage.rename(run_dir)
-    return {"folder": run_dir, "audio": run_dir / "旁白.wav", "cuts": cuts, "frames": frames, "voice": voice}
+    return {"folder": run_dir, "audio": run_dir / "旁白.wav", "cuts": cuts, "frames": frames, "voice": voice,
+            "signature": stamp, "previous": earlier}
 
 
 def manifest_clip(cut, row):
     record = {"text": cut.line, "source": cut.asset["path"], "source_start": 0,
               "start_frame": cut.start, "end_frame": cut.end, "hold_frames": cut.freeze,
-              "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end}
+              "caption": cut.caption,
+              "caption_start_frame": cut.caption_start, "caption_end_frame": cut.caption_end,
+              "video_key": digest(["vertical-1080-v1", cut.asset["path"], file_revision(cut.asset["path"]),
+                                   cut.end - cut.start])}
     if origin := cut.asset.get("origin"):
         used_frames = cut.end - cut.start - cut.freeze
         used_end = min(origin["end_ms"], origin["start_ms"] + round(used_frames * 1000 / FPS))
@@ -503,10 +613,25 @@ def export_draft(project, prepared, root, progress):
             if Path(previous["draft"]) == target:
                 return previous
         raise ValueError(f"草稿目录已存在：{target.name}")
-    plates = []
+    manifest_path = run_dir / "制作清单.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    old_plates = {
+        item["video_key"]: (folder / f"镜头-{index:02}.mp4", item["video_hash"])
+        for folder, prior in reversed(prepared["previous"])
+        for index, item in enumerate(prior["clips"], 1) if "video_key" in item and "video_hash" in item
+    }
+    plates, reused_video = [], []
     for index, cut in enumerate(prepared["cuts"], 1):
         progress(f"正在准备镜头 {index}/{len(prepared['cuts'])}…")
         plate = run_dir / f"镜头-{index:02}.mp4"
+        item = manifest["clips"][index - 1]
+        previous_plate, expected_hash = old_plates.get(item["video_key"], (None, None))
+        if previous_plate and previous_plate.is_file() and file_hash(previous_plate) == expected_hash:
+            shutil.copyfile(previous_plate, plate)
+            item["video_hash"] = expected_hash
+            plates.append(plate)
+            reused_video.append(index)
+            continue
         frame_count = cut.end - cut.start
         # Keep the original composition and create exact 30 fps clip boundaries.
         filters = ("scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
@@ -515,7 +640,10 @@ def export_draft(project, prepared, root, progress):
         run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", cut.asset["path"],
             "-vf", filters, "-frames:v", frame_count, "-an", "-threads", 4, "-c:v", "libx264",
             "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", plate, timeout=180)
+        item["video_hash"] = file_hash(plate)
         plates.append(plate)
+    manifest["production"]["reuse"]["video"] = reused_video
+    atomic_json(manifest_path, manifest)
     progress("正在写入剪映画面、旁白和字幕三轨…")
     # Build outside the visible draft list, then publish the complete folder.
     stage_root = root / ".video-factory-staging"
@@ -582,7 +710,8 @@ def export_draft(project, prepared, root, progress):
         write_json(meta_path, metadata)
         staged.rename(target)
     result = {"name": name, "draft": str(target), "output": str(run_dir),
-              "duration": prepared["frames"] / FPS, "registered": False, "warning": ""}
+              "duration": prepared["frames"] / FPS, "registered": False, "warning": "",
+              "production_signature": prepared["signature"]}
     try:
         if not editor_running():
             register_existing(result)
