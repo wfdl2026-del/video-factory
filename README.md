@@ -50,4 +50,12 @@ ZIP 仍提供便携启动方式。选择 ZIP 时需要提前安装 [Python 3.11 
 
 使用者从 GitHub Releases 下载新版 Setup，关闭工作台后运行。遇到版本问题时，从开始菜单打开上一个已安装版本，或下载旧包重新安装。项目数据和软件版本分开保存。正式更新前可复制数据目录，连同原始素材和剪映草稿一并留档。
 
-维护者在 Windows 上运行 `python scripts/build_installer.py v0.3.0` 可生成 Setup 和 SHA-256 校验文件。推送 `v*` 标签后，GitHub Actions 在独立 Windows 虚拟机安装同一个待发布的 Setup，生成剪映画面、字幕和旁白三轨草稿。验收通过后才创建 Release。源代码、依赖清单和发布流程随版本记录，项目记录、媒体、回执、凭据和用户配置保存在本地。
+维护者在 Windows 上运行 `python scripts/build_installer.py v0.3.1` 可生成待签名的 Setup。推送版本标签后，Actions 也会构建候选包，并在独立 Windows 虚拟机安装和生成三轨草稿。
+
+### 签名和发布
+
+1. 用自己的发布者身份配置受信任的 Windows 代码签名证书或签名服务。若通过 Windows 证书库使用证书，在装有 Windows SDK SignTool 的签名机运行 `scripts/installer_signature.ps1 -Installer <Setup.exe> -CertificateThumbprint <证书指纹> -TimestampServer <签发机构的RFC3161地址>`。脚本签名并生成最终文件的 SHA-256 校验文件。若使用独立云工具签名，运行同一脚本的 `-WriteChecksum` 模式验证签名并生成校验文件。
+2. 将签名后的 EXE 和该校验文件上传到对应标签的 GitHub 草稿 Release。在 Actions 手动运行 Windows release，填入版本号。流程从草稿 Release 下载 EXE，校验信任状态、时间戳和 SHA-256，再在干净 Windows 虚拟机安装并生成三轨草稿。
+3. 在 Windows 桌面确认下载的安装包显示正确的发布者，安装详情和剪映草稿符合预期后，发布草稿 Release。
+
+源代码、依赖清单和发布流程随版本记录。项目记录、媒体、回执、凭据和用户配置保存在本地。

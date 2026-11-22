@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 
 VERSION = "8.1.2"
@@ -18,13 +18,18 @@ URLS = (
 FILES = ("bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE", "README.txt")
 
 
+def log(message):
+    # NSIS nsExec reads its child process output using the Windows code page.
+    print(message.encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
+
+
 def install(target):
     target.mkdir(parents=True, exist_ok=True)
     stamp = target / ".source-sha256"
     if stamp.is_file() and stamp.read_text(encoding="ascii") == SHA256 and all(
         (target / name).is_file() for name in FILES
     ):
-        print(f"FFmpeg {VERSION} 已就绪。", flush=True)
+        log(f"FFmpeg {VERSION} is already installed.")
         return
 
     with TemporaryDirectory(dir=target.parent, prefix="ffmpeg-") as directory:
@@ -32,23 +37,24 @@ def install(target):
         archive = scratch / "ffmpeg.zip"
         for url in URLS:
             try:
-                print(f"正在下载 FFmpeg {VERSION}…", flush=True)
+                log(f"Downloading FFmpeg {VERSION}...")
                 with urlopen(url, timeout=40) as response, archive.open("wb") as stream:
                     downloaded = 0
                     for chunk in iter(lambda: response.read(8 * 1024 * 1024), b""):
                         downloaded += len(chunk)
                         if downloaded > ARCHIVE_BYTES:
-                            raise ValueError("下载文件超过预期大小。")
+                            raise ValueError("Download exceeds the expected size.")
                         stream.write(chunk)
-                        print(f"FFmpeg 下载进度 {downloaded * 100 // ARCHIVE_BYTES}%", flush=True)
+                        log(f"FFmpeg download: {downloaded * 100 // ARCHIVE_BYTES}%")
                 with archive.open("rb") as stream:
                     if file_digest(stream, "sha256").hexdigest() != SHA256:
-                        raise ValueError("下载文件的 SHA-256 不匹配。")
+                        raise ValueError("FFmpeg archive SHA-256 mismatch.")
+                log("FFmpeg archive SHA-256 verified.")
                 break
             except (OSError, ValueError) as error:
-                print(error, flush=True)
+                log(f"Download attempt failed: {error}")
         else:
-            raise ValueError("无法下载并验证 FFmpeg 官方推荐的 Windows 构建。")
+            raise ValueError("Unable to download and verify the FFmpeg Windows build.")
         with ZipFile(archive) as package:
             for name in FILES:
                 package.extract(f"{ARCHIVE}/{name}", scratch)
@@ -56,11 +62,12 @@ def install(target):
         for name in FILES:
             os.replace(scratch / ARCHIVE / name, target / name)
         stamp.write_text(SHA256, encoding="ascii")
-        print(f"FFmpeg {VERSION} 和 FFprobe 已就绪。", flush=True)
+        log(f"FFmpeg {VERSION} and FFprobe are ready.")
 
 
 if __name__ == "__main__":
     try:
         install(Path(__file__).resolve().parent / "runtime" / "ffmpeg")
-    except (OSError, ValueError, KeyError) as error:
-        sys.exit(str(error))
+    except (OSError, ValueError, KeyError, BadZipFile) as error:
+        log(f"FFmpeg setup failed: {error}")
+        sys.exit(1)
