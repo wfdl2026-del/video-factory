@@ -33,7 +33,8 @@ def main():
         print(f"用户数据目录：{p.DATA_HOME}")
         print("草稿组件：" + ("已就绪" if ready else "首次启动时安装"))
         print("视频工具：" + ("缺少 " + "、".join(missing) if missing else "FFmpeg 和 FFprobe 已就绪"))
-        print("剪映：" + ("已找到程序" if p.known_editor() else "打开草稿时可选择 JianyingPro.exe"))
+        editor = p.known_editor()
+        print("剪映：" + (str(editor) if editor else "未检测到，安装国内剪映后可重新检查。"))
         try:
             delivery.lark_binary()
         except ValueError:

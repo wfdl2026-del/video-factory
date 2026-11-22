@@ -376,7 +376,53 @@ def known_editor():
         choices.insert(0, custom.read_text(encoding="utf-8-sig").strip())
     install = Path(os.environ["LOCALAPPDATA"]) / "JianyingPro"
     choices.extend((install / "Apps" / "JianyingPro.exe", install / "JianyingPro.exe"))
-    return next((Path(path) for path in choices if path and Path(path).is_file()), None)
+    found = next((Path(path) for path in choices if path and Path(path).is_file()
+                  and Path(path).name.casefold() == "jianyingpro.exe"), None)
+    if found:
+        return found
+    for directory in editor_install_directories():
+        for relative in ("JianyingPro.exe", "Apps/JianyingPro.exe"):
+            candidate = directory / relative
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def editor_install_directories():
+    import winreg
+
+    base = r"Software\Microsoft\Windows\CurrentVersion"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            access = winreg.KEY_READ | view
+            try:
+                with winreg.OpenKey(hive, base + r"\App Paths\JianyingPro.exe", 0, access) as key:
+                    executable, _ = winreg.QueryValueEx(key, "")
+                    yield Path(os.path.expandvars(executable.strip('"'))).parent
+            except OSError:
+                pass
+            try:
+                with winreg.OpenKey(hive, base + r"\Uninstall", 0, access) as uninstall:
+                    for index in range(winreg.QueryInfoKey(uninstall)[0]):
+                        try:
+                            with winreg.OpenKey(uninstall, winreg.EnumKey(uninstall, index), 0, access) as key:
+                                name, _ = winreg.QueryValueEx(key, "DisplayName")
+                                if "剪映" not in name and "jianyingpro" not in name.casefold():
+                                    continue
+                                try:
+                                    install, _ = winreg.QueryValueEx(key, "InstallLocation")
+                                    if install:
+                                        yield Path(os.path.expandvars(install.strip('"')))
+                                except OSError:
+                                    pass
+                                icon, _ = winreg.QueryValueEx(key, "DisplayIcon")
+                                path = re.sub(r",\s*-?\d+$", "", icon).strip('"')
+                                if path:
+                                    yield Path(os.path.expandvars(path)).parent
+                        except OSError:
+                            continue
+            except OSError:
+                continue
 
 
 def write_registered_entry(root, entry, output):

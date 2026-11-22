@@ -2,28 +2,93 @@ name: Windows release
 
 on:
   push:
+    branches: ['installer-acceptance']
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    runs-on: windows-2025
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Verify source and package
+      - name: Choose the release version
+        id: version
         shell: pwsh
         run: |
-          python -X utf8 -m compileall -q workbench
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v0.0.0-qa' }
+          "value=$version" >> $env:GITHUB_OUTPUT
+      - name: Build the Windows installer and ZIP
+        shell: pwsh
+        env:
+          WORKBENCH_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          python -X utf8 -m compileall -q workbench installer scripts
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -X utf8 scripts/build_release.py $env:GITHUB_REF_NAME
-      - name: Publish release
+          python -X utf8 scripts/build_installer.py $env:WORKBENCH_VERSION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 scripts/build_release.py $env:WORKBENCH_VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/VideoWorkbench-*
+          if-no-files-found: error
+          compression-level: 0
+
+  acceptance:
+    name: Clean Windows install and draft
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-packages
+          path: packages
+      - name: Install with a clean PATH and create a three-track draft
+        shell: pwsh
+        env:
+          WORKBENCH_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $installer = (Resolve-Path -LiteralPath "packages/VideoWorkbench-$env:WORKBENCH_VERSION-Windows-x64-Setup.exe").Path
+          $installed = Join-Path $env:LOCALAPPDATA "Programs\VideoWorkbench\$env:WORKBENCH_VERSION"
+          $env:VIDEO_WORKBENCH_HOME = Join-Path $env:RUNNER_TEMP 'fresh-video-workbench-data'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          if (Get-Command python.exe,ffmpeg.exe -ErrorAction SilentlyContinue) {
+            throw 'A pre-existing Python or FFmpeg is available in the acceptance PATH.'
+          }
+          if (Test-Path -LiteralPath $installed) { throw 'Unexpected pre-existing installation.' }
+          $setup = Start-Process -FilePath $installer -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exit code: $($setup.ExitCode)" }
+          $python = Join-Path $installed 'runtime\python.exe'
+          & $python -I -X utf8 (Join-Path $installed 'launch.pyw') --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -X utf8 scripts/check_installed_draft.py $installed (Join-Path $env:RUNNER_TEMP 'draft-fixture')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  publish:
+    name: Publish the verified installer
+    if: github.ref_type == 'tag'
+    needs: [build, acceptance]
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-packages
+          path: packages
+      - name: Create GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $package = "dist/VideoWorkbench-$env:GITHUB_REF_NAME-Windows.zip"
-          gh release create $env:GITHUB_REF_NAME $package "$package.sha256" --verify-tag --generate-notes
+          $assets = @(Get-ChildItem -LiteralPath packages -File | ForEach-Object FullName)
+          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes

@@ -1,3 +1,8 @@
 pyJianYingDraft==0.3.1
 Pillow==12.3.0
 pywin32==311
+comtypes==1.5.0
+imageio==2.38.2
+numpy==2.4.6
+pymediainfo==7.0.1
+uiautomation==2.0.29

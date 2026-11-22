@@ -4,10 +4,13 @@ Windows 视频工作台把素材和文案做成可分别编辑的剪映画面、
 
 ## 安装与首次启动
 
-1. 将 Windows 发布包解压到任意普通目录。安装 [Python 3.11 Windows 桌面版](https://www.python.org/downloads/windows/)（含 Tcl/Tk 和 pip）和 [FFmpeg](https://ffmpeg.org/download.html)，确认 `ffmpeg -version`、`ffprobe -version` 在新开终端中可运行。
-2. 安装并打开一次国内[剪映专业版](https://www.capcut.cn/)。自动打开和导出使用 Windows 简体中文 OCR，已按剪映 11.8 验证。使用自定义安装位置时，工作台需要时会让你选择 `JianyingPro.exe`。如有自定义草稿目录，在工作台手动选择。
-3. 双击 **启动工作台.cmd**。首次启动会通过 pip 安装固定版本的草稿依赖；再次双击会切回已开的工作台。也可以在解压目录运行 `.\启动工作台.cmd --check` 查看本机依赖。
-4. Windows 本机语音需要系统安装中文语音。MiniMax 和飞书分别使用使用者自己的服务凭据，按下文配置。
+1. 在 GitHub Releases 下载 **Windows-x64-Setup.exe**，双击安装。安装器给当前用户准备专用的 Python 和草稿组件，从 FFmpeg 推荐的 Windows 构建来源下载 FFmpeg 和 FFprobe 并校验。首次安装需要联网。安装器适用于 x64 Windows 10 和 Windows 11。
+2. 安装并打开一次国内[剪映专业版](https://www.capcut.cn/)。工作台会自动查找已安装的剪映，标准位置或安装登记可识别的自定义位置都可用。需要时可以手动选 `JianyingPro.exe` 或草稿目录。自动打开和导出使用 Windows 简体中文 OCR，已按剪映 11.8 验证。
+3. 从 Windows 开始菜单打开对应版本的「视频工作台」。要快速生成一份中文草稿，可选已安装简体中文语音的「Windows 本机语音」，或配置自己账号的 MiniMax Key。使用飞书交付时，按下文配置自己的飞书应用和目标文件夹。
+
+安装器把程序放在 `%LOCALAPPDATA%\Programs\VideoWorkbench\<版本>`。程序自带的 Python 只供工作台使用，FFmpeg 也保存在该安装目录下。开始菜单可同时保留不同版本，卸载程序会保留项目数据。
+
+ZIP 仍提供便携启动方式。选择 ZIP 时需要提前安装 [Python 3.11 Windows 桌面版](https://www.python.org/downloads/windows/)和 [FFmpeg](https://ffmpeg.org/download.html)，解压后双击 **启动工作台.cmd**。源码工作区也可用同一启动命令。
 
 发布版在 `%LOCALAPPDATA%\VideoWorkbench` 中保存项目、队列和输出。多个版本的发布包可以放在不同目录。更换版本前关闭工作台，同一 Windows 用户重新启动后可继续使用原有项目。源代码工作区沿用其原有 `.workbench` 与 `output` 路径。
 
@@ -45,6 +48,6 @@ Windows 视频工作台把素材和文案做成可分别编辑的剪映画面、
 
 ## 版本更新与回退
 
-使用者从 GitHub Releases 下载对应版本的 Windows ZIP，关闭工作台后解压并启动。遇到版本问题时可以启动上一个发布包，软件版本和用户数据分开保存。正式更新前可复制数据目录，连同原始素材和剪映草稿一并留档。
+使用者从 GitHub Releases 下载新版 Setup，关闭工作台后运行。遇到版本问题时，从开始菜单打开上一个已安装版本，或下载旧包重新安装。项目数据和软件版本分开保存。正式更新前可复制数据目录，连同原始素材和剪映草稿一并留档。
 
-维护者在本地运行 `python scripts/build_release.py v0.2.0` 可生成 ZIP 和 SHA-256 校验文件。在 GitHub 上推送 `v*` 版本标签时，Actions 会校验源码、重新打包并创建对应 Release。源代码、依赖清单和发布流程随版本记录，项目记录、媒体、回执、凭据和用户配置保存在本地。
+维护者在 Windows 上运行 `python scripts/build_installer.py v0.3.0` 可生成 Setup 和 SHA-256 校验文件。推送 `v*` 标签后，GitHub Actions 在独立 Windows 虚拟机安装同一个待发布的 Setup，生成剪映画面、字幕和旁白三轨草稿。验收通过后才创建 Release。源代码、依赖清单和发布流程随版本记录，项目记录、媒体、回执、凭据和用户配置保存在本地。
