@@ -83,9 +83,9 @@ class BatchDelivery:
         self.timer = window.after(100, self.poll)
 
     def restore(self, saved):
-        if not saved:
+        if not saved.get("jobs"):
             return
-        folder = delivery.folder_token(saved["target"])
+        folder = None
         by_run = {Path(draft["output"]).name: draft for draft in self.drafts}
         jobs = {}
         for record in saved["jobs"]:
@@ -95,6 +95,8 @@ class BatchDelivery:
             draft = by_run[key]
             job = {"draft": draft}
             if record.get("source"):
+                if folder is None:
+                    folder = delivery.folder_token(saved["target"])
                 source = Path(record["source"]).resolve()
                 base = delivery.export_file(draft)
                 if (source.parent.parent != base.parent / "成片"
@@ -150,13 +152,32 @@ class BatchDelivery:
 
     def add(self):
         index = self.draft_picker.current()
-        if index < 0:
+        if index >= 0:
+            self.add_draft(self.drafts[index])
+
+    def add_draft(self, draft, *, target=None):
+        if self.running:
             return
-        draft = self.drafts[index]
+        if target:
+            current = self.target.get().strip()
+            try:
+                if current and delivery.folder_token(current) != delivery.folder_token(target):
+                    self.status.set("此项目和当前队列使用不同的飞书文件夹。请先完成当前队列。")
+                    return
+            except ValueError as error:
+                self.status.set(str(error))
+                return
+            if not current:
+                self.target.set(target)
+        self.drafts = delivery.available_drafts()
+        self.draft_picker.configure(values=[item["name"] for item in self.drafts])
+        if draft["name"] in self.draft_picker["values"]:
+            self.draft_picker.set(draft["name"])
         key = Path(draft["output"]).name
         if key not in self.jobs:
             self.jobs[key] = {"draft": draft}
             self.table.insert("", "end", iid=key, values=(0, draft["name"], "待交付"))
+            self.save_queue()
         self.table.selection_set(key)
         self.table.see(key)
         self.refresh()
@@ -165,12 +186,20 @@ class BatchDelivery:
         key = self.selected()
         self.table.delete(key)
         del self.jobs[key]
+        self.save_queue()
         self.refresh()
 
     def move_up(self):
         key = self.selected()
         self.table.move(key, "", self.table.index(key) - 1)
+        self.save_queue()
         self.refresh()
+
+    def save_queue(self):
+        try:
+            self.save_checkpoint(self.table.get_children(), self.target.get().strip(), resume=False)
+        except OSError as error:
+            self.status.set(f"无法保存队列。{error}")
 
     def open_receipt(self):
         self.workbench.open_file(self.jobs[self.selected()]["receipt"]["url"])
@@ -208,7 +237,7 @@ class BatchDelivery:
         if self.workbench.busy or self.workbench.delivery_active:
             self.status.set("请等待工作台当前操作结束。")
             return None
-        executable = p.known_editor()
+        executable = self.workbench.editor_executable()
         if not executable:
             self.status.set("找不到剪映专业版。")
         return executable
@@ -247,7 +276,7 @@ class BatchDelivery:
             target = self.target.get().strip()
             folder = delivery.folder_token(target)
             self.workbench.project["feishu_folder"] = target
-            p.save_session(self.workbench.project)
+            self.workbench.save_project()
             self.save_checkpoint(order, target, resume=True)
         except (ValueError, OSError) as error:
             self.status.set(str(error))

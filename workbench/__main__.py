@@ -10,7 +10,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import batch, delivery, jianying_export, minimax_voice, pipeline as p
+from . import batch, delivery, jianying_export, minimax_voice, pipeline as p, projects
 
 
 DEPS = p.STATE / "deps"
@@ -30,7 +30,9 @@ FONT = "Microsoft YaHei UI"
 class Workbench:
     def __init__(self, root):
         self.root = root
-        self.project = p.load_session()
+        self.library = projects.Projects()
+        self.project = self.library.entries[self.library.active]
+        self.switching_project = False
         self.busy = False
         self.delivery_window = None
         self.delivery_draft = None
@@ -43,7 +45,7 @@ class Workbench:
         self.draft_option = tk.StringVar(value=self.project.get("draft_root") or str(p.default_draft_root()))
         self.title = tk.StringVar(value=self.project["title"])
         self.voice_choice = tk.StringVar(value=p.VOICE_OPTIONS[p.voice_provider(self.project)])
-        self.note = tk.StringVar(value="导入视频和文案，或载入数控样片开始。")
+        self.note = tk.StringVar(value="导入视频和文案开始。")
         self.summary = tk.StringVar()
         self.output_label = tk.StringVar(value="等待生成")
         saved = self.project.get("last_draft")
@@ -54,7 +56,7 @@ class Workbench:
         self.choice = tk.StringVar()
         self.create_styles()
         self.build()
-        self.refresh()
+        self.refresh(save=False)
         self.root.after(100, self.poll)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after_idle(self.resume_batch_delivery)
@@ -118,7 +120,9 @@ class Workbench:
         header.grid(row=0, column=0, sticky="ew")
         self.label(header, "视频工作台", size=22, color="white", bg=DARK, bold=True).pack(side="left")
         self.label(header, "剪映专业版", size=11, color="#c4d4cb", bg=DARK).pack(side="left", padx=20)
-        self.button(header, "载入数控样片", self.demo, quiet=True).pack(side="right")
+        self.button(header, "项目列表", self.open_projects, quiet=True).pack(side="right")
+        if (p.DEMO / "剪映素材").is_dir():
+            self.button(header, "载入数控样片", self.demo, quiet=True).pack(side="right", padx=(8, 0))
         self.button(header, "批量交付", self.open_batch_delivery, quiet=True).pack(side="right", padx=(8, 0))
         self.button(header, "飞书交付", self.open_delivery, quiet=True).pack(side="right", padx=8)
         self.button(header, "导出并上传飞书", lambda: self.open_delivery(automatic=True), primary=True).pack(side="right")
@@ -205,15 +209,148 @@ class Workbench:
         self.draft_label.pack(fill="x")
 
     def rename(self, *_):
-        if self.busy:
+        if self.busy or self.switching_project:
             return
         self.project["title"] = self.title.get().strip() or "短视频项目"
-        p.save_session(self.project)
+        self.save_project()
+
+    def save_project(self):
+        self.library.save()
+
+    def switch_project(self, identifier):
+        self.project = self.library.activate(identifier)
+        if self.delivery_window and self.delivery_window.winfo_exists():
+            self.delivery_window.destroy()
+            self.start_delivery = None
+        self.prepared = None
+        self.switching_project = True
+        try:
+            self.title.set(self.project["title"])
+            self.voice_choice.set(p.VOICE_OPTIONS[p.voice_provider(self.project)])
+            self.draft_option.set(self.project.get("draft_root") or str(p.default_draft_root()))
+        finally:
+            self.switching_project = False
+        self.last_result = self.project.get("last_draft") if projects.draft_exists(self.project) else None
+        self.output_label.set(f"上次草稿  ·  {self.last_result['duration']:.2f} 秒" if self.last_result else "等待生成")
+        self.assets.selection_remove(*self.assets.selection())
+        self.rows.selection_remove(*self.rows.selection())
+        self.refresh(save=False)
+        self.note.set(f"已打开项目「{self.project['title']}」。")
+
+    def open_projects(self):
+        if self.busy or self.delivery_active:
+            self.note.set("当前操作完成后可切换项目。")
+            return
+        window = tk.Toplevel(self.root, bg=BG)
+        window.title("项目列表")
+        window.geometry(f"820x490+{self.root.winfo_rootx() + 36}+{self.root.winfo_rooty() + 56}")
+        window.minsize(690, 415)
+        window.transient(self.root)
+        window.grab_set()
+        panel = self.panel(window)
+        panel.pack(fill="both", expand=True, padx=12, pady=12)
+        table = self.table(panel, ("title", "content", "state"), (315, 126, 125), ("项目名称", "已配镜头 / 文案", "交付状态"), 6)
+        controls = tk.Frame(panel, bg=PANEL)
+        controls.pack(fill="x", pady=(10, 0))
+        info = tk.StringVar()
+        self.label(panel, variable=info, color=MUTED, wraplength=720).pack(fill="x", pady=(10, 6))
+        recover = tk.Frame(panel, bg=PANEL)
+        recover.pack(fill="x")
+        self.label(recover, "旧草稿", color=MUTED).pack(side="left", padx=(0, 8))
+        draft_picker = ttk.Combobox(recover, state="readonly")
+        draft_picker.pack(side="left", fill="x", expand=True)
+        receipts = {}
+
+        try:
+            saved = batch.load_checkpoint()
+        except (ValueError, OSError):
+            saved = {}
+        queued = {record["run_id"] for record in saved.get("jobs", ())}
+        if self.batch_delivery:
+            queued.update(self.batch_delivery.jobs)
+        used = {projects.draft_run(record) for record in self.library.entries.values()}
+        legacy = [draft for draft in delivery.available_drafts() if Path(draft["output"]).name not in used]
+        draft_picker.configure(values=[draft["name"] for draft in legacy], state="readonly" if legacy else "disabled")
+        if legacy:
+            draft_picker.current(0)
+        for identifier, record in self.library.entries.items():
+            receipt = receipts[identifier] = projects.latest_receipt(record.get("last_draft"))
+            row_count = len(record["rows"])
+            matches = sum(bool(row["asset"]) for row in record["rows"])
+            run = projects.draft_run(record)
+            state = ("已交付" if receipt else "已加入队列" if run in queued else "待交付" if projects.draft_exists(record)
+                     else "草稿缺失" if run else "编辑中")
+            table.insert("", "end", iid=identifier, values=(record["title"], f"{matches} / {row_count}", state))
+
+        def selected():
+            return next(iter(table.selection()), self.library.active)
+
+        def activate(identifier):
+            try:
+                self.switch_project(identifier)
+            except OSError as error:
+                messagebox.showerror("无法打开项目", str(error), parent=window)
+            else:
+                window.destroy()
+
+        def add(record):
+            try:
+                identifier = self.library.add(record)
+            except OSError as error:
+                messagebox.showerror("无法保存项目", str(error), parent=window)
+            else:
+                activate(identifier)
+
+        def new():
+            title = simpledialog.askstring("新建项目", "输入项目名称。", parent=window)
+            if title and title.strip():
+                add(projects.new_project(title.strip(), self.project))
+
+        def restore():
+            index = draft_picker.current()
+            if index < 0:
+                return
+            try:
+                record = projects.restore_project(legacy[index], self.project)
+            except (OSError, ValueError, KeyError) as error:
+                messagebox.showerror("无法恢复旧草稿", str(error), parent=window)
+            else:
+                add(record)
+
+        def queue():
+            record = self.library.entries[selected()]
+            if projects.draft_exists(record):
+                window.destroy()
+                self.open_batch_delivery(default_target=record.get("feishu_folder", ""))
+                if self.batch_delivery:
+                    self.batch_delivery.add_draft(record["last_draft"], target=record.get("feishu_folder"))
+
+        def update_selection(_=None):
+            key = selected()
+            record = self.library.entries[key]
+            info.set(record.get("last_draft", {}).get("name", "此项目尚未生成剪映草稿。"))
+            link_button.configure(state="normal" if receipts[key] else "disabled")
+            queue_button.configure(state="normal" if projects.draft_exists(record) and not receipts[key] else "disabled")
+
+        self.button(controls, "打开项目", lambda: activate(selected()), primary=True, managed=False).pack(side="left")
+        self.button(controls, "新建项目", new, managed=False).pack(side="left", padx=7)
+        link_button = self.button(controls, "打开飞书成片", lambda: self.open_file(receipts[selected()]["url"]), managed=False)
+        link_button.pack(side="right")
+        queue_button = self.button(controls, "加入批量队列", queue, managed=False)
+        queue_button.pack(side="right", padx=7)
+        self.button(recover, "从旧草稿恢复", restore, managed=False).pack(side="right", padx=(8, 0))
+        table.bind("<<TreeviewSelect>>", update_selection)
+        table.bind("<Double-1>", lambda event: activate(selected()) if table.identify_row(event.y) else None)
+        table.bind("<Return>", lambda _: activate(selected()))
+        table.selection_set(self.library.active)
+        table.focus(self.library.active)
+        table.focus_set()
+        update_selection()
 
     def change_voice(self, *_):
         provider = tuple(p.VOICE_OPTIONS)[self.voice_picker.current()]
         self.project["voice_provider"] = provider
-        p.save_session(self.project)
+        self.save_project()
         self.prepared = None
         self.note.set(f"旁白已选用 {p.VOICE_OPTIONS[provider]}。重新生成后即可试听。")
 
@@ -236,7 +373,7 @@ class Workbench:
         selection = tree.selection()
         return int(selection[0]) if selection else None
 
-    def refresh(self):
+    def refresh(self, *, save=True):
         assets = self.project["assets"]
         rows = self.project["rows"]
         a, r = self.selected(self.assets), self.selected(self.rows)
@@ -259,7 +396,8 @@ class Workbench:
         if rows:
             self.rows.selection_set(str(min(r or 0, len(rows) - 1)))
         self.show_row()
-        p.save_session(self.project)
+        if save:
+            self.save_project()
 
     def show_asset(self, *_):
         index = self.selected(self.assets)
@@ -294,14 +432,10 @@ class Workbench:
         self.note.set(f"已更新第 {index + 1} 句的镜头。")
 
     def demo(self):
-        if (self.project["rows"] or self.project["assets"]) and self.project["title"] != "数控车床试切":
-            if not messagebox.askyesno("载入数控样片", "载入样片会替换工作台当前的文案和素材列表。继续吗？"):
-                return
         try:
             sample = p.load_demo()
-            self.project.update(sample)
-            self.title.set(sample["title"])
-            self.refresh()
+            project = projects.new_project(sample["title"], self.project) | sample
+            self.switch_project(self.library.add(project))
             self.note.set("已载入五段实拍和五句文案。点「自动匹配」查看对应镜头。")
         except (OSError, ValueError) as error:
             self.error(error)
@@ -365,7 +499,7 @@ class Workbench:
         index = self.selected(self.assets)
         if index is not None:
             self.project["assets"][index]["tags"] = self.tags.get().strip()
-            p.save_session(self.project)
+            self.save_project()
             self.note.set("镜头标签已保存。")
 
     def play_asset(self):
@@ -390,7 +524,7 @@ class Workbench:
         if path:
             self.draft_option.set(path)
             self.project["draft_root"] = path
-            p.save_session(self.project)
+            self.save_project()
 
     def start_job(self, make_draft):
         if self.busy:
@@ -445,7 +579,7 @@ class Workbench:
                     if self.last_result:
                         project = self.last_result
                         self.project["last_draft"] = project
-                        p.save_session(self.project)
+                        self.save_project()
                         self.output_label.set(f"三轨草稿已生成  ·  {duration:.2f} 秒")
                         self.note.set(f"{project['name']}。点「打开剪映」进入草稿并人工微调{tail}。")
                         if project["warning"]:
@@ -459,7 +593,7 @@ class Workbench:
                     self.last_result = result
                     self.project["last_draft"] = result
                     try:
-                        p.save_session(self.project)
+                        self.save_project()
                     except OSError as error:
                         self.error(error)
                     else:
@@ -503,9 +637,8 @@ class Workbench:
         if self.busy or self.delivery_active:
             self.note.set("请等待当前操作结束后再打开剪映。")
             return
-        path = p.known_editor()
+        path = self.editor_executable()
         if not path:
-            self.note.set("请通过 Windows 开始菜单打开剪映专业版。")
             return
         result = deepcopy(self.last_result or self.project.get("last_draft"))
         if not result:
@@ -533,6 +666,29 @@ class Workbench:
 
         Thread(target=task, daemon=True).start()
 
+    def editor_executable(self):
+        path = p.known_editor()
+        if path:
+            return path
+        picked = filedialog.askopenfilename(
+            title="请选择已安装的剪映程序 JianyingPro.exe",
+            filetypes=[("剪映专业版", "JianyingPro.exe")], parent=self.root,
+        )
+        if not picked:
+            self.note.set("请安装剪映专业版，或选择已安装的 JianyingPro.exe。")
+            return None
+        path = Path(picked).resolve()
+        if path.name.casefold() != "jianyingpro.exe":
+            self.error("请选择 JianyingPro.exe。")
+            return None
+        try:
+            p.STATE.mkdir(parents=True, exist_ok=True)
+            (p.STATE / "editor-path.txt").write_text(str(path), encoding="utf-8")
+        except OSError as error:
+            self.error(error)
+            return None
+        return path
+
     def resume_batch_delivery(self):
         try:
             saved = batch.load_checkpoint()
@@ -542,7 +698,7 @@ class Workbench:
         if saved.get("resume"):
             self.open_batch_delivery(saved=saved)
 
-    def open_batch_delivery(self, *, saved=None):
+    def open_batch_delivery(self, *, saved=None, default_target=None):
         if self.batch_delivery:
             self.batch_delivery.window.deiconify()
             self.batch_delivery.window.lift()
@@ -555,6 +711,8 @@ class Workbench:
                 except (OSError, ValueError) as error:
                     self.note.set(f"无法读取批量交付记录。{error}")
                     return
+            if default_target is not None and not saved.get("jobs"):
+                saved = {"target": default_target}
             self.batch_delivery = batch.BatchDelivery(self, saved)
             if saved.get("resume"):
                 self.batch_delivery.start()
@@ -577,7 +735,8 @@ class Workbench:
             return
         try:
             base_path = delivery.export_file(draft)
-            path = delivery.last_export_file(base_path, self.project.get("last_export"))
+            latest = projects.latest_receipt(draft)
+            path = delivery.last_export_file(base_path, self.project.get("last_export") or latest.get("source"))
             receipt = delivery.receipt_for(path)
         except (OSError, ValueError) as error:
             self.error(error)
@@ -635,7 +794,7 @@ class Workbench:
             try:
                 token = delivery.folder_token(target.get())
                 self.project["feishu_folder"] = target.get().strip()
-                p.save_session(self.project)
+                self.save_project()
             except (OSError, ValueError) as error:
                 status.set(str(error))
                 return
@@ -708,7 +867,7 @@ class Workbench:
                     if kind == "exported":
                         path = data
                         self.project["last_export"] = str(path)
-                        p.save_session(self.project)
+                        self.save_project()
                         export_title.set(path.stem)
                         export_folder.set(str(path.parent))
                         continue
@@ -781,7 +940,7 @@ def main():
     import win32event
     import winerror
 
-    workspace = hashlib.sha256(os.path.normcase(str(p.ROOT)).encode()).hexdigest()[:16]
+    workspace = hashlib.sha256(os.path.normcase(str(p.DATA_HOME)).encode()).hexdigest()[:16]
     name = f"Local\\VideoFactory.Workbench.{workspace}"
     wake = win32event.CreateEvent(None, False, False, name + ".Wake")
     instance = win32event.CreateMutex(None, False, name)

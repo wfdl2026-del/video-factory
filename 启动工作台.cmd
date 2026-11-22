@@ -1,21 +1,17 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-where python >nul 2>&1
-if errorlevel 1 goto failed
-python -c "import site; site.addsitedir(r'.workbench\deps'); import pyJianYingDraft, win32gui; from PIL import ImageGrab" >nul 2>&1
-if errorlevel 1 (
-    python -m pip install --disable-pip-version-check --no-input --target ".workbench\deps" -r requirements.txt
-    if errorlevel 1 goto failed
-)
-where pythonw >nul 2>&1
-if not errorlevel 1 (
-    start "" pythonw.exe -X utf8 -m workbench
-    exit /b 0
-)
-python -X utf8 -m workbench
+chcp 65001 >nul
+set "WORKBENCH_PYTHON=python"
+py -3.11 -c "import sys" >nul 2>&1
+if not errorlevel 1 set "WORKBENCH_PYTHON=py -3.11"
+%WORKBENCH_PYTHON% -c "import sys" >nul 2>&1
+if errorlevel 1 goto python_missing
+%WORKBENCH_PYTHON% -X utf8 -m workbench.bootstrap %*
 if errorlevel 1 goto failed
 exit /b 0
+:python_missing
+echo Install Python 3.11 for Windows and add it to PATH.
 :failed
 pause
 exit /b 1

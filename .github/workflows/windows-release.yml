@@ -1,0 +1,29 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify source and package
+        shell: pwsh
+        run: |
+          python -X utf8 -m compileall -q workbench
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 scripts/build_release.py $env:GITHUB_REF_NAME
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $package = "dist/VideoWorkbench-$env:GITHUB_REF_NAME-Windows.zip"
+          gh release create $env:GITHUB_REF_NAME $package "$package.sha256" --verify-tag --generate-notes

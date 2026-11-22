@@ -21,8 +21,11 @@ from . import minimax_voice
 
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / ".workbench"
-OUTPUT = ROOT / "output" / "workbench"
+DATA_HOME = Path(os.environ.get("VIDEO_WORKBENCH_HOME") or (
+    Path(os.environ["LOCALAPPDATA"]) / "VideoWorkbench" if (ROOT / ".release").is_file() else ROOT
+)).expanduser().resolve()
+STATE = DATA_HOME / ".workbench"
+OUTPUT = DATA_HOME / "output" / "workbench"
 DEMO = ROOT / "output" / "cnc-lathe-trial"
 FPS = 30
 SAMPLE_RATE = 48_000
@@ -77,10 +80,6 @@ def load_session():
     if path.is_file():
         return json.loads(path.read_text(encoding="utf-8"))
     return {"title": "短视频项目", "assets": [], "rows": [], "draft_root": ""}
-
-
-def save_session(project):
-    atomic_json(STATE / "project.json", project)
 
 
 def clip_info(path, tags=""):
@@ -371,11 +370,13 @@ def editor_running():
 
 
 def known_editor():
-    choices = [Path(os.environ["LOCALAPPDATA"]) / "JianyingPro" / "Apps" / "JianyingPro.exe"]
-    custom = os.environ.get("VIDEO_WORKBENCH_JIANYING_EXE")
-    if custom:
-        choices.insert(0, Path(custom))
-    return next((path for path in choices if path.is_file()), None)
+    choices = [os.environ.get("VIDEO_WORKBENCH_JIANYING_EXE"), shutil.which("JianyingPro.exe")]
+    custom = STATE / "editor-path.txt"
+    if custom.is_file():
+        choices.insert(0, custom.read_text(encoding="utf-8-sig").strip())
+    install = Path(os.environ["LOCALAPPDATA"]) / "JianyingPro"
+    choices.extend((install / "Apps" / "JianyingPro.exe", install / "JianyingPro.exe"))
+    return next((Path(path) for path in choices if path and Path(path).is_file()), None)
 
 
 def write_registered_entry(root, entry, output):

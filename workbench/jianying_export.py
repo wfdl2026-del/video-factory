@@ -630,6 +630,8 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
         suffix = run_id[-4:]
         cards = (title["left"] - round(9 * dpi_scale), y + round(34 * dpi_scale),
                  right - round(22 * dpi_scale), min(bottom, y + round(205 * dpi_scale)))
+        first_card = (cards[0], cards[1], min(cards[2], cards[0] + round(110 * dpi_scale)),
+                      min(cards[3], y + round(154 * dpi_scale)))
         found_card = False
         for _ in range(4):
             if win32gui.GetForegroundWindow() != home:
@@ -638,6 +640,11 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
                 require_focus(home)
             found = [line for line in read_ocr(cards, include_lines=True)
                      if draft_number(line["text"]).endswith(suffix)]
+            if not found:
+                # Long titles are ellipsized, leaving a few small digits on the first
+                # result. Reading that card alone allows OCR to use a larger scale.
+                found = [line for line in read_ocr(first_card, include_lines=True)
+                         if draft_number(line["text"]).endswith(suffix)]
             if len(found) == 1:
                 found_card = True
                 card = found[0]
