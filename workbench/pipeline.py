@@ -254,8 +254,9 @@ def synthesize_windows(requests, scratch):
     write_json(job, {"items": requests})
     script = (ROOT / "workbench" / "voice.ps1").read_text(encoding="utf-8-sig")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     return run(
-        "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+        shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
         env={**os.environ, "VIDEO_FACTORY_VOICE_JOB": str(job)}, timeout=180,
     )
 

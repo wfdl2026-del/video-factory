@@ -12,6 +12,7 @@ BrandingText "视频工作台 ${VERSION}"
 !include "WinVer.nsh"
 
 !define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装视频工作台。$\r$\n$\r$\nPython 和草稿组件已包含在安装包中。安装时需联网准备 FFmpeg 和 FFprobe。$\r$\n$\r$\n点击「安装」开始。"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchWorkbench
 !define MUI_FINISHPAGE_RUN_TEXT "打开视频工作台"

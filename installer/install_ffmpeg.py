@@ -1,7 +1,6 @@
 from hashlib import file_digest
 import os
 from pathlib import Path
-import shutil
 import sys
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
@@ -11,6 +10,7 @@ from zipfile import ZipFile
 VERSION = "8.1.2"
 ARCHIVE = f"ffmpeg-{VERSION}-essentials_build"
 SHA256 = "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec"
+ARCHIVE_BYTES = 109728040
 URLS = (
     f"https://github.com/GyanD/codexffmpeg/releases/download/{VERSION}/{ARCHIVE}.zip",
     f"https://www.gyan.dev/ffmpeg/builds/packages/{ARCHIVE}.zip",
@@ -34,7 +34,13 @@ def install(target):
             try:
                 print(f"正在下载 FFmpeg {VERSION}…", flush=True)
                 with urlopen(url, timeout=40) as response, archive.open("wb") as stream:
-                    shutil.copyfileobj(response, stream)
+                    downloaded = 0
+                    for chunk in iter(lambda: response.read(8 * 1024 * 1024), b""):
+                        downloaded += len(chunk)
+                        if downloaded > ARCHIVE_BYTES:
+                            raise ValueError("下载文件超过预期大小。")
+                        stream.write(chunk)
+                        print(f"FFmpeg 下载进度 {downloaded * 100 // ARCHIVE_BYTES}%", flush=True)
                 with archive.open("rb") as stream:
                     if file_digest(stream, "sha256").hexdigest() != SHA256:
                         raise ValueError("下载文件的 SHA-256 不匹配。")
