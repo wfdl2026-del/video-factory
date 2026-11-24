@@ -6,6 +6,13 @@ Uses the same quick_video.make() as the 生成视频 button. Set VIDEO_WORKBENCH
 apart from a real workspace, VIDEO_WORKBENCH_AI=claude to use Claude Code instead of Codex, and
 --voice edge|windows|minimax to pick the narration voice. Prints the plan with source time ranges and
 writes a contact sheet of the finished video next to it.
+
+    --shot-list            write the 拍摄清单 for the topic first, as 「还没拍？先出拍摄清单」 does, and check
+                           the footage against it while generating
+    --line 2=新的旁白       after generating, change sentence 2 and regenerate as 「逐句修改」 does
+    --shot 3=C07  --drop 4  switch sentence 3 to segment C07, remove sentence 4 (same regeneration)
+    --export DIR           write the 发布包 (MP4, two covers, per-platform copy) into DIR
+    --from RUN_FOLDER      skip generating and start from an earlier run's 一键成片.json (for edit checks)
 """
 
 import argparse
@@ -16,7 +23,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from workbench import pipeline as p, quick_video  # noqa: E402
+from workbench import pipeline as p, publish, quick_video, shot_labels, shot_list  # noqa: E402
 
 
 def contact_sheet(video, seconds, target):
@@ -41,15 +48,7 @@ def contact_sheet(video, seconds, target):
         sheet.save(target, quality=88)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("topic")
-    parser.add_argument("clips", nargs="+")
-    parser.add_argument("--voice", default=p.fallback_voice(), choices=tuple(p.VOICE_OPTIONS))
-    args = parser.parse_args()
-    project = {"title": "短视频项目", "assets": [p.clip_info(path) for path in args.clips], "rows": [],
-               "draft_root": "", "voice_provider": args.voice}
-    result, prepared = quick_video.make(project, args.topic, lambda note: print("·", note, flush=True))
+def show(result, prepared):
     folder = Path(result["video"]).parent
     record = json.loads((folder / "一键成片.json").read_text(encoding="utf-8"))
     print(f"\n{result['title']} · {result['duration']:.2f} 秒 · {result['voice']}")
@@ -62,9 +61,71 @@ def main():
               f"{f'，末帧定格 {cut.freeze / p.FPS:.2f}s' if cut.freeze else ''}")
         print(f"   旁白：{beat['line']}\n   依据：{beat['evidence']}")
     print(f"补拍提示：{result['missing'] or '无'}")
+    for item in result.get("checklist") or []:
+        print(f"清单 {item['number']}【{item['role']}】{item['what']} → {item['shot'] or '没拍到'} {item['note']}")
+    copy = result.get("publish")
+    if copy:
+        print(f"封面标题：{copy['cover_title']}")
+        for name in publish.PLATFORMS:
+            print(f"【{name}】" + publish.platform_text(name, copy["platforms"][name]).replace("\n\n", " ｜ "))
+    else:
+        print(result.get("publish_error"))
+    print("疑似违规：" + ("；".join(result["wording"]) or "无"))
     sheet = folder / "看片联络表.jpg"
     contact_sheet(result["video"], result["duration"], sheet)
     print(f"联络表：{sheet}")
+
+
+def pair(value):
+    number, _, text = value.partition("=")
+    if not number.isdecimal() or not text:
+        raise argparse.ArgumentTypeError("写成 序号=内容，例如 2=新的旁白")
+    return int(number), text
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("topic")
+    parser.add_argument("clips", nargs="+")
+    parser.add_argument("--voice", default=p.fallback_voice(), choices=tuple(p.VOICE_OPTIONS))
+    parser.add_argument("--shot-list", action="store_true")
+    parser.add_argument("--line", type=pair, action="append", default=[])
+    parser.add_argument("--shot", type=pair, action="append", default=[])
+    parser.add_argument("--drop", type=int, action="append", default=[])
+    parser.add_argument("--export")
+    parser.add_argument("--from", dest="earlier")
+    args = parser.parse_args()
+    project = {"title": "短视频项目", "assets": [p.clip_info(path) for path in args.clips], "rows": [],
+               "draft_root": "", "voice_provider": args.voice}
+    progress = lambda note: print("·", note, flush=True)  # noqa: E731
+    if args.shot_list:
+        project["shot_list"] = shot_list.make(shot_labels.executable(), args.topic)
+        print(shot_list.text(project["shot_list"]) + "\n")
+    if args.earlier:
+        record = json.loads((Path(args.earlier) / "一键成片.json").read_text(encoding="utf-8"))
+        result = {key: value for key, value in record.items() if key != "beats"}
+        print(f"沿用 {args.earlier}")
+    else:
+        result, prepared = quick_video.make(project, args.topic, progress)
+        show(result, prepared)
+    if args.line or args.shot or args.drop:
+        edits = [{"shot": item["shot"], "line": item["line"]} for item in result["plan"]]
+        for number, text in args.line:
+            edits[number - 1]["line"] = text
+        for number, shot in args.shot:
+            edits[number - 1]["shot"] = shot.upper()
+        edits = [edit for number, edit in enumerate(edits, 1) if number not in args.drop]
+        candidates, _ = quick_video.load_candidates(result)
+        for note in quick_video.edit_notes(edits, candidates):
+            print("提示：" + note)
+        print("\n—— 逐句修改后重新生成 ——")
+        project["quick_result"] = result
+        result, prepared = quick_video.remake(project, result, edits, progress)
+        show(result, prepared)
+        manifest = json.loads((Path(result["video"]).parent / "制作清单.json").read_text(encoding="utf-8"))
+        print("复用：", manifest["production"]["reuse"])
+    if args.export:
+        print(f"发布包：{publish.export(result, args.export)}")
 
 
 if __name__ == "__main__":

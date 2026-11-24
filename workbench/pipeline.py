@@ -752,7 +752,7 @@ def export_draft(project, prepared, root, progress):
                                            micros(cut.caption_end) - micros(cut.caption_start))
             caption = jy.TextSegment(
                 cut.caption, caption_interval, style=jy.TextStyle(size=11, align=1, bold=True),
-                clip_settings=jy.ClipSettings(transform_y=-.68),
+                clip_settings=jy.ClipSettings(transform_y=-.5),  # above the platform caption area, as in the MP4
                 border=jy.TextBorder(color=(0, 0, 0), width=13.0),
             )
             script.add_segment(caption, "字幕")

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from . import minimax_voice, moments, pipeline as p, segments, shot_labels
+from . import minimax_voice, moments, pipeline as p, publish, segments, shot_labels, shot_list
 
 
 PREVIEW_FPS = 12
@@ -63,7 +63,10 @@ PLAN_PROMPT = """为用户剪一条 20 到 30 秒的中文竖屏实拍短视频�
    画面撑不住的程度词不要用，例如“清清楚楚”“非常均匀”“又快又稳”。
 8. evidence 写这段画面里确实看到了什么。title 是简短中文标题。
 9. 主题的一部分缺画面时，用现有画面写能成立的版本，missing 用一句话写明要补拍什么；素材齐全时 missing 留空。
-   主题与画面基本无关时返回空 beats，missing 说明需要什么素材。"""
+   主题与画面基本无关时返回空 beats，missing 说明需要什么素材。
+10. 数据里有 checklist 时，它是员工拍摄前拿到的拍摄清单，covered_by 是拍到这一条的片段。
+   在不违反以上规则的前提下，优先用这些片段、按清单顺序讲；清单没拍到的部分不要假装有画面。
+   清单里没拍到的条目工作台会单独列出，missing 只写清单之外还缺的画面。"""
 
 
 def placement(item, first):
@@ -106,14 +109,18 @@ def look_alikes(candidates, looks):
     return alike
 
 
-def plan_data(topic, candidates, alike):
-    return {"topic": topic, "shots": [{
+def plan_data(topic, candidates, alike, checked=None):
+    data = {"topic": topic, "shots": [{
         "id": identifier, "source": item["source"]["name"], "phase": item["phase"], "action": item["action"],
         "subject": item["subject"], "description": item["description"],
         "seconds": round((placement(item, False)[1] - placement(item, False)[0]) / 1000, 1),
         "max_chars_if_first": char_budget(item, True), "max_chars": char_budget(item, False),
         "looks_like": alike[identifier],
     } for identifier, item in candidates.items()]}
+    if checked:
+        data["checklist"] = [{"number": item["number"], "role": item["role"], "what": item["what"],
+                              "covered_by": item["shot"]} for item in checked]
+    return data
 
 
 def spoken(text):
@@ -196,18 +203,28 @@ def result_gap(beats, candidates, missing, shown):
 
 
 def choose(project, topic, progress):
+    """Plan the cut. Returns title, beats, reshoot note, candidates, the checked shot list and thumbnails."""
     candidates, binary = moments.find(project, progress)
     if not candidates:
         raise ValueError("素材里没有找到能看清的动作。请导入拍到产品使用过程的实拍后再生成。")
-    progress("正在根据实拍写旁白、挑镜头…")
     with TemporaryDirectory(prefix="video-workbench-quick-") as scratch:
         folder = Path(scratch)
         picture = moments.candidate_sheet(candidates, folder)
-        schema = deepcopy(PLAN_SCHEMA)
-        schema["properties"]["beats"]["items"]["properties"]["shot"]["enum"] = list(candidates)
+        thumbs = {identifier: (folder / f"{identifier}.jpg").read_bytes()
+                  for identifier in candidates if (folder / f"{identifier}.jpg").is_file()}
         looks = {}
         alike = look_alikes(candidates, looks)
-        prompt = PLAN_PROMPT + "\n\n" + json.dumps(plan_data(topic, candidates, alike), ensure_ascii=False)
+        checked = []
+        planned = shot_list.applies(project.get("shot_list"), topic)
+        if planned:
+            progress("正在对照拍摄清单检查素材…")
+            checked = shot_list.coverage(binary, project["shot_list"], candidates,
+                                         plan_data(topic, candidates, alike)["shots"], picture)
+        progress("正在根据实拍写旁白、挑镜头…")
+        schema = deepcopy(PLAN_SCHEMA)
+        schema["properties"]["beats"]["items"]["properties"]["shot"]["enum"] = list(candidates)
+        data = plan_data(topic, candidates, alike, checked)
+        prompt = PLAN_PROMPT + "\n\n" + json.dumps(data, ensure_ascii=False)
         correction = ""
         rejected = []
         best = None
@@ -234,7 +251,7 @@ def choose(project, topic, progress):
                     # The estimate runs about a second short of the real voice; fit_duration covers the rest.
                     if not repeats and seconds >= TARGET_SECONDS - 1:
                         kept[0]["rejected_plans"] = rejected
-                        return (*plan, candidates)
+                        return (*plan, candidates, checked, thumbs, binary)
                     ends_on_result = result["result_shown"] and candidates[kept[-1]["shot"]]["phase"] == "结果"
                     score = (ends_on_result, seconds)
                     if best is None or score > best[0]:
@@ -254,7 +271,7 @@ def choose(project, topic, progress):
                 if attempt == 2:
                     if best:
                         best[1][1][0]["rejected_plans"] = rejected
-                        return (*best[1], candidates)
+                        return (*best[1], candidates, checked, thumbs, binary)
                     raise ValueError(f"选片未完成。{error}请补充不同动作或机位的实拍再试。") from error
                 correction = (f"\n\n上一版分镜有问题：{error}\n请保留上一版里没有问题的部分，"
                               "从头改正后重新输出完整分镜，并再次核对以上全部要求。")
@@ -269,9 +286,28 @@ def shot_ranges(beats, candidates):
 
 def make(project, topic, progress):
     progress("正在读取实拍素材…")
-    title, beats, missing, candidates = choose(project, topic, progress)
+    title, beats, missing, candidates, checked, thumbs, binary = choose(project, topic, progress)
     if project["title"] in ("短视频项目", (project.get("quick_result") or {}).get("title")):
         project["title"] = title
+    if checked:
+        missing = " ".join(item for item in (missing, shot_list.gaps(checked)) if item)
+    return render(project, topic, title, beats, missing, candidates, progress,
+                  checked=checked, thumbs=thumbs, binary=binary)
+
+
+def cover_frame(beats, candidates, copy=None):
+    """The shot the copywriter picked for the cover, else the result the cut ends on, else the opening."""
+    if copy and copy.get("cover_beat"):
+        item = candidates[beats[copy["cover_beat"] - 1]["shot"]]
+    else:
+        last = candidates[beats[-1]["shot"]]
+        item = last if last["phase"] == "结果" else candidates[beats[0]["shot"]]
+    return {"path": item["source"]["path"], "ms": item["key_ms"]}
+
+
+def render(project, topic, title, beats, missing, candidates, progress, *, checked=(), thumbs=None, binary=None,
+           base_missing=None, previous_folder=None):
+    """Cut the planned beats, voice and caption them, and write the MP4 with its publish copy."""
     if p.voice_provider(project) == "minimax" and not minimax_voice.load_key():
         project["voice_provider"] = p.fallback_voice()
     assets = {asset["path"]: asset for asset in project["assets"] if not asset.get("quick_cut")}
@@ -287,16 +323,19 @@ def make(project, topic, progress):
                      "asset": clip["path"], "match_reason": beat["evidence"]})
     project.update(assets=list(assets.values()), rows=rows)
     try:
-        prepared = p.prepare(project, progress, duration_bounds=(TARGET_SECONDS, 30))
+        prepared = p.prepare(project, progress, previous_folder, duration_bounds=(TARGET_SECONDS, 30))
     except ValueError as error:
         if "20–30" not in str(error):
             raise
         # Better a shorter honest cut than slowing the voice right down or padding with the same picture.
-        prepared = p.prepare(project, progress, duration_bounds=(8, 30))
+        prepared = p.prepare(project, progress, previous_folder, duration_bounds=(8, 30))
     seconds = prepared["frames"] / p.FPS
+    base_missing = missing if base_missing is None else base_missing
     if seconds < TARGET_SECONDS - 0.5:
         gap = f"不重复的画面只够约 {seconds:.0f} 秒，想做满 20 秒请再补拍 1–2 个不同的动作或细节镜头。"
-        missing = " ".join(item for item in (missing, gap) if item)
+        missing = " ".join(item for item in (base_missing, gap) if item)
+    else:
+        missing = base_missing
     plates = p.render_plates(prepared, progress)
     folder = prepared["folder"]
     video = folder / "成片.mp4"
@@ -306,10 +345,10 @@ def make(project, topic, progress):
         rendered = scratch / video.name
         listing = folder / ".镜头顺序.ffconcat"
         listing.write_text("ffconcat version 1.0\n" + "".join(f"file '{plate.name}'\n" for plate in plates), encoding="utf-8")
+        publish.safe_caption_ass(prepared["cuts"], folder / "字幕-安全区.ass")
         try:
             p.run("ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", listing.name,
-                  "-i", prepared["audio"], "-map", "0:v:0", "-map", "1:a:0",
-                  "-vf", "subtitles=字幕.srt:force_style='FontName=Microsoft YaHei,Fontsize=12,Bold=1,Outline=1.3,Shadow=0,MarginV=34,Alignment=2'",
+                  "-i", prepared["audio"], "-map", "0:v:0", "-map", "1:a:0", "-vf", "subtitles=字幕-安全区.ass",
                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "19", "-threads", "4",
                   "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", rendered, cwd=folder, timeout=240)
         finally:
@@ -320,11 +359,88 @@ def make(project, topic, progress):
               "-q:v", 4, "-threads", "1", frames / "%04d.jpg", timeout=90)
         frames.rename(folder / "frames")
         rendered.rename(video)
+    save_candidates(folder, candidates, thumbs)
+    copy, copy_error = None, ""
+    progress("正在写各平台标题和话题…")
+    try:
+        copy = publish.write_copy(binary or shot_labels.executable(), topic, title, beats, missing)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        copy_error = f"各平台文案没有生成：{error}"[:200]
+    plan = [{key: beat[key] for key in ("shot", "line", "evidence", "shows") if key in beat} for beat in beats]
     result = {"video": str(video), "title": title, "duration": prepared["frames"] / p.FPS,
               "signature": prepared["signature"], "voice": prepared["voice"], "missing": missing,
-              "holds": [round(cut.freeze / p.FPS, 2) for cut in prepared["cuts"]]}
-    p.write_json(folder / "一键成片.json", {**result, "topic": topic, "beats": beats})
+              "base_missing": base_missing, "topic": topic,
+              "holds": [round(cut.freeze / p.FPS, 2) for cut in prepared["cuts"]],
+              "plan": plan, "checklist": list(checked), "publish": copy, "publish_error": copy_error,
+              "wording": publish.warnings(beats, copy), "cover_frame": cover_frame(beats, candidates, copy)}
+    p.write_json(folder / "一键成片.json", {**result, "beats": beats})
     return result, prepared
+
+
+def save_candidates(folder, candidates, thumbs):
+    """Keep every found segment and its picture with the run, so a sentence can switch to another shot later."""
+    target = folder / "候选镜头"
+    target.mkdir(exist_ok=True)
+    for identifier, data in (thumbs or {}).items():
+        (target / f"{identifier}.jpg").write_bytes(data)
+    p.write_json(target / "candidates.json", candidates)
+
+
+def load_candidates(result):
+    folder = Path(result["video"]).parent / "候选镜头"
+    candidates = json.loads((folder / "candidates.json").read_text(encoding="utf-8"))
+    for item in candidates.values():
+        if not Path(item["source"]["path"]).is_file():
+            raise ValueError(f"原片已移动或删除：{item['source']['name']}。请重新导入后再生成。")
+    return candidates, {identifier: folder / f"{identifier}.jpg" for identifier in candidates}
+
+
+def shot_budget(candidates, shot, first):
+    return char_budget(candidates[shot], first)
+
+
+def edit_notes(edits, candidates):
+    """Problems a person should know about before regenerating; none of them blocks it."""
+    notes = []
+    used = {}
+    for number, edit in enumerate(edits, 1):
+        limit = shot_budget(candidates, edit["shot"], number == 1)
+        length = spoken(edit["line"])
+        if length > limit + 1:
+            notes.append(f"第 {number} 句 {length} 字，这个镜头约够读 {limit} 字，画面末尾会定格一会儿。")
+        if edit["shot"] in used:
+            notes.append(f"第 {number} 句和第 {used[edit['shot']]} 句用的是同一个镜头。")
+        used.setdefault(edit["shot"], number)
+    return notes
+
+
+def remake(project, result, edits, progress):
+    """Regenerate after a person changed lines, switched shots or removed sentences on the result page.
+
+    edits: the sentences in order, each {"shot": candidate id, "line": text}. Unchanged lines reuse their
+    voice, unchanged shots their rendered plate."""
+    candidates, thumb_paths = load_candidates(result)
+    if not edits:
+        raise ValueError("至少保留一句旁白和一个镜头。")
+    previous = {item["shot"]: item for item in result.get("plan", [])}
+    beats = []
+    for number, edit in enumerate(edits, 1):
+        shot = edit["shot"]
+        line = tidy(edit["line"])
+        if shot not in candidates:
+            raise ValueError(f"第 {number} 句的镜头已不存在，请重新选择。")
+        if not 2 <= spoken(line) <= 60:
+            raise ValueError(f"第 {number} 句旁白请写 2 到 60 个字。")
+        earlier = previous.get(shot, {})
+        beats.append({"shot": shot, "line": line, "shows": earlier.get("shows", candidates[shot]["action"]),
+                      "evidence": earlier.get("evidence") or candidates[shot]["description"]})
+    thumbs = {identifier: path.read_bytes() for identifier, path in thumb_paths.items() if path.is_file()}
+    base = result.get("base_missing", result.get("missing", ""))
+    if not base and candidates[beats[-1]["shot"]]["phase"] != "结果":
+        base = result_gap(beats, candidates, "", False)
+    return render(project, result.get("topic") or project.get("quick_topic", ""), result["title"], beats, base,
+                  candidates, progress, checked=result.get("checklist", []), thumbs=thumbs,
+                  previous_folder=Path(result["video"]).parent)
 
 
 def existing_result(project):

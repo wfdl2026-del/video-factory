@@ -8,7 +8,7 @@ from tkinter import ttk
 
 from PIL import Image, ImageTk
 
-from . import quick_video
+from . import quick_video, shot_list
 
 
 SCREEN = "#172d2c"
@@ -125,6 +125,7 @@ class QuickHome:
         self.names = tk.StringVar()
         self.status = tk.StringVar()
         self.result_note = tk.StringVar()
+        self.shot_note = tk.StringVar()
 
         header = tk.Frame(self.frame, bg=dark, padx=24, pady=13)
         header.grid(row=0, column=0, sticky="ew")
@@ -151,6 +152,12 @@ class QuickHome:
         self.entry.bind("<Return>", lambda _event: app.start_quick_video())
         self.entry.bind("<FocusOut>", lambda _event: app.save_topic())
         app.label(form, "例如，拍清楚电钻怎么在木板上打孔。", size=9, color=muted).pack(fill="x")
+        planning = tk.Frame(form, bg=panel_color)
+        planning.pack(fill="x", pady=(12, 0))
+        app.button(planning, "还没拍？先出拍摄清单", app.start_shot_list).pack(side="left")
+        self.shot_link = app.button(planning, "查看清单", app.show_shot_list, quiet=True, managed=False)
+        app.label(form, variable=self.shot_note, size=9, color=muted, wraplength=370, justify="left").pack(
+            fill="x", pady=(4, 0))
         self.generate = app.button(form, "生成视频", app.start_quick_video, primary=True)
         self.generate.pack(fill="x", pady=(21, 8))
         app.label(form, variable=self.status, color=ink, size=9, wraplength=370, justify="left").pack(fill="x")
@@ -158,26 +165,60 @@ class QuickHome:
         results = app.panel(body)
         results.grid(row=0, column=1, sticky="nsew")
         app.label(results, "成片预览", bold=True, size=14).pack(fill="x", pady=(0, 5))
-        self.player = LocalPreview(app, results)
-        app.label(results, variable=self.result_note, size=9, color=muted, wraplength=460,
-                  justify="left").pack(fill="x", pady=(6, 2))
-        self.actions = tk.Frame(results, bg=panel_color)
-        for label, action in (("保存 MP4", app.save_quick_video), ("修改", app.show_advanced),
-                              ("在剪映中编辑", app.edit_quick_in_jianying), ("交付飞书", app.open_quick_delivery)):
-            app.button(self.actions, label, action).pack(side="left", padx=(0, 6))
+        # Preview on the left, what to do next on the right: nothing can be pushed below the window.
+        content = tk.Frame(results, bg=panel_color)
+        content.pack(fill="both", expand=True)
+        viewer = tk.Frame(content, bg=panel_color)
+        viewer.pack(side="left", anchor="n")
+        self.player = LocalPreview(app, viewer)
+        side = tk.Frame(content, bg=panel_color)
+        side.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        app.label(side, variable=self.result_note, size=9, color=muted, wraplength=210,
+                  justify="left").pack(fill="x", pady=(0, 10))
+        self.actions = tk.Frame(side, bg=panel_color)
+        app.button(self.actions, "导出发布包", app.export_quick_package, primary=True).pack(fill="x", pady=(0, 6))
+        app.button(self.actions, "逐句修改", app.open_beat_editor).pack(fill="x", pady=(0, 6))
+        self.reshoot = app.button(self.actions, "补拍清单", app.show_reshoot)
+        self.more = tk.Frame(self.actions, bg=panel_color)
+        self.more.pack(fill="x", pady=(10, 0))
+        for label, action in (("在剪映中编辑", app.edit_quick_in_jianying), ("交付飞书", app.open_quick_delivery),
+                              ("高级制作", app.show_advanced)):
+            app.button(self.more, label, action).pack(fill="x", pady=(0, 6))
+        self.topic.trace_add("write", lambda *_: self.sync_shot_list())
 
     def sync_assets(self):
         paths = [asset["name"] for asset in self.app.project["assets"] if not asset.get("quick_cut")]
         self.materials.set(f"已导入 {len(paths)} 段实拍" if paths else "可一次选择多个视频文件")
         self.names.set("\n".join(paths[:3]) + (f"\n另有 {len(paths) - 3} 段" if len(paths) > 3 else ""))
 
+    def sync_shot_list(self):
+        listing = self.app.project.get("shot_list")
+        if not listing:
+            self.shot_note.set("员工拍摄前先出一份清单，照着拍更容易一次成片。")
+            self.shot_link.pack_forget()
+            return
+        current = shot_list.applies(listing, self.topic.get())
+        self.shot_note.set(f"已有拍摄清单 {len(listing['items'])} 条" +
+                           ("，生成时会逐条核对有没有拍到。" if current else "，但主题已改，生成时不会对照。"))
+        self.shot_link.pack(side="left", padx=8)
+
     def sync_result(self):
+        self.sync_shot_list()
         result = quick_video.existing_result(self.app.project)
         self.player.load(result)
         if result:
             headline = f"{result['title']} · {result['duration']:.2f} 秒"
-            self.result_note.set("\n".join(item for item in (headline, result["missing"]) if item))
-            self.actions.pack(fill="x", pady=(3, 0))
+            checked = shot_list.summary(result.get("checklist") or [])
+            missing = result["missing"]
+            if len(missing) > 60:
+                missing = missing[:56] + "…（点「补拍清单」看全部）"
+            warned = f"有 {len(result['wording'])} 处疑似违规说法，导出前会提示。" if result.get("wording") else ""
+            self.result_note.set("\n".join(item for item in (headline, checked, missing, warned) if item))
+            if result["missing"]:
+                self.reshoot.pack(fill="x", pady=(0, 6), before=self.more)
+            else:
+                self.reshoot.pack_forget()
+            self.actions.pack(fill="x")
         else:
             self.result_note.set("")
             self.actions.pack_forget()

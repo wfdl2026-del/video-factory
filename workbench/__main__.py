@@ -4,15 +4,14 @@ import importlib.util
 import os
 from pathlib import Path
 from queue import Empty, Queue
-import shutil
 import site
 import subprocess
-from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import archive, batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, quick_video, segments, shot_labels
+from . import (archive, batch, delivery, jianying_export, minimax_voice, pipeline as p, projects, publish, quick_video,
+               quick_windows, segments, shot_labels, shot_list)
 from .archive_desk import ArchiveDesk
 from .copy_desk import CopyDesk
 from .review_desk import ReviewDesk
@@ -932,28 +931,98 @@ class Workbench:
             self.switching_project = False
         self.refresh(save=False)
         self.home.sync_result()
-        self.home.status.set(f"视频已生成，可以播放和保存 MP4。旁白 · {prepared['voice']}")
+        self.home.status.set(f"视频已生成，可以播放、逐句修改或导出发布包。旁白 · {prepared['voice']}")
 
-    def save_quick_video(self):
+    def start_shot_list(self):
+        if self.busy or self.delivery_active:
+            return
+        topic = self.home.topic.get().strip()
+        if not topic or len(topic) > 240:
+            self.home.status.set("先在上面用一句话写这条视频想讲什么，再出拍摄清单。")
+            self.home.entry.focus_set()
+            return
+        self.save_topic()
+        self.disable_buttons()
+        self.home.status.set("正在按主题写拍摄清单…")
+
+        def task():
+            try:
+                self.events.put(("shot_list", shot_list.make(shot_labels.executable(), topic)))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def show_shot_list(self):
+        if self.project.get("shot_list"):
+            quick_windows.ShotListWindow(self)
+
+    def show_reshoot(self):
         result = quick_video.existing_result(self.project)
-        if not result:
+        if result and result["missing"]:
+            quick_windows.ReshootWindow(self, result)
+
+    def open_beat_editor(self):
+        result = quick_video.existing_result(self.project)
+        if not result or self.busy:
             return
-        target = filedialog.asksaveasfilename(title="保存 MP4", defaultextension=".mp4",
-                                              initialfile=quick_video.save_name(result), filetypes=[("MP4 视频", "*.mp4")])
-        if not target:
+        if not result.get("plan"):
+            self.error("这条视频是旧版本生成的，没有逐句记录。请重新点「生成视频」后再逐句修改。")
             return
-        target = Path(target)
-        source = Path(result["video"])
         try:
-            if target.resolve() != source.resolve():
-                with TemporaryDirectory(prefix=".video-workbench-", dir=target.parent) as scratch:
-                    temporary = Path(scratch) / "video.mp4"
-                    shutil.copyfile(source, temporary)
-                    temporary.replace(target)
-        except OSError as error:
+            self.home.player.stop()
+            quick_windows.BeatEditor(self, result)
+        except (OSError, ValueError) as error:
             self.error(error)
-        else:
-            self.home.status.set(f"已保存 MP4 · {target.name}")
+
+    def start_quick_remake(self, edits):
+        result = quick_video.existing_result(self.project)
+        if not result or self.busy or self.delivery_active:
+            return
+        project = deepcopy(self.project)
+        self.disable_buttons()
+        self.home.status.set("正在按修改重新生成…")
+
+        def task():
+            try:
+                fresh, prepared = quick_video.remake(project, result, edits,
+                                                     lambda note: self.events.put(("progress", note)))
+                project.update(quick_result=fresh, quick_delivery={})
+                self.events.put(("quick_success", (project, prepared)))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def export_quick_package(self):
+        result = quick_video.existing_result(self.project)
+        if not result or self.busy:
+            return
+        if not result.get("cover_frame"):
+            self.error("这条视频是旧版本生成的，没有封面和各平台文案。请重新点「生成视频」后再导出。")
+            return
+        if not quick_windows.confirm_wording(self, result):
+            return
+        parent = filedialog.askdirectory(title="选择发布包保存位置", mustexist=True)
+        if not parent:
+            return
+        self.home.player.stop()
+        self.disable_buttons()
+        self.home.status.set("正在导出发布包…")
+
+        def task():
+            try:
+                self.events.put(("quick_exported", (result, publish.export(result, parent))))
+            except Exception as error:
+                self.events.put(("quick_error", str(error)))
+
+        Thread(target=task, daemon=True).start()
+
+    def open_folder(self, folder):
+        try:
+            os.startfile(folder)
+        except (AttributeError, OSError) as error:
+            self.error(f"无法打开文件夹：{error}")
 
     def edit_quick_in_jianying(self):
         result = quick_video.existing_result(self.project)
@@ -1028,6 +1097,21 @@ class Workbench:
                         self.accept_quick_video(*payload)
                     except (OSError, ValueError) as error:
                         self.error(error)
+                elif event == "shot_list":
+                    self.enable_buttons()
+                    self.project["shot_list"] = payload
+                    try:
+                        self.save_project()
+                    except OSError as error:
+                        self.error(error)
+                    self.home.sync_shot_list()
+                    self.home.status.set(f"拍摄清单已写好，共 {len(payload['items'])} 条。可以复制发到手机。")
+                    quick_windows.ShotListWindow(self)
+                elif event == "quick_exported":
+                    self.enable_buttons()
+                    result, folder = payload
+                    self.home.status.set(f"发布包已导出 · {folder.name}")
+                    quick_windows.PublishWindow(self, result, folder)
                 elif event == "quick_draft":
                     self.enable_buttons()
                     self.last_result = self.project["last_draft"] = payload
