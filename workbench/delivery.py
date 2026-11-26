@@ -3,7 +3,6 @@ from datetime import datetime
 import hashlib
 import json
 import math
-import msvcrt
 import os
 from pathlib import Path
 import re
@@ -231,6 +230,8 @@ def wait_for_video(path, stop, timeout=900, alternates=()):
 
 @contextmanager
 def upload_lock(output, name=".feishu-upload.lock"):
+    import msvcrt  # Windows only; imported here so the rest of the module loads anywhere
+
     with (output / name).open("a+b") as handle:
         handle.seek(0)
         try:

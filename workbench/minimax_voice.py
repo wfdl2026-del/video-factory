@@ -32,9 +32,18 @@ def save_key(value):
         raise ValueError(f"Windows 凭据管理器无法保存 MiniMax Key（错误 {error.winerror}）。") from None
 
 
+# The web console sets the key it keeps for the running job; the Tk workbench leaves this empty.
+KEY_OVERRIDE = None
+
+
 def load_key():
-    import pywintypes
-    import win32cred
+    if KEY_OVERRIDE:
+        return KEY_OVERRIDE
+    try:
+        import pywintypes
+        import win32cred
+    except ImportError:     # not Windows, or pywin32 not installed yet
+        return os.getenv("MINIMAX_API_KEY", "").strip()
 
     try:
         blob = win32cred.CredRead(CREDENTIAL, win32cred.CRED_TYPE_GENERIC, 0)["CredentialBlob"]

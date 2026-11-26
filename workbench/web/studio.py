@@ -1,0 +1,360 @@
+"""Videos in the web console: the same project records, footage and one-click pipeline as the Tk workbench.
+
+Projects live in the shared .workbench/projects.json, so a video started here opens in the Tk workbench for 剪映 and
+飞书 delivery. Every model call in a job goes through the routes chosen in 模型与服务 (ai.Router), and every number the
+modules expose is applied for the job (options.Options).
+"""
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from .. import ai, minimax_voice, options, pipeline as p, projects, publish, quick_video, shot_list
+from . import catalog, environment
+
+UPLOADS = p.DATA_HOME / "素材"
+EXPORTS = p.DATA_HOME / "发布包"
+MAX_UPLOAD = 8 * 1024 ** 3
+
+
+# ---------- settings -> pipeline ----------
+def build_options(settings):
+    data = settings.raw()
+    module = lambda name: settings.module_values(data, name)  # noqa: E731
+    shot, understand, subtitle, cover = module("shot_list"), module("understand"), module("subtitle"), module("cover")
+    enabled = [item for item in data["platforms"] if item.get("enabled")] or data["platforms"][:1]
+    shops = data.get("shops") or []
+    shop = next((item for item in shops if item.get("default")), shops[0] if shops else None)
+    disabled = set(data["wording"]["disabled"])
+    rules = tuple((item["pattern"], item["reason"]) for item in catalog.BUILTIN_RULES if item["id"] not in disabled) + \
+        tuple((item["pattern"], item["reason"]) for item in data["wording"]["custom"] if item.get("enabled", True))
+    edge = next((item for item in data["providers"] if item["kind"] == "edge"), {})
+    return options.Options(
+        list_min=shot["min_items"], list_max=shot["max_items"], item_min_seconds=shot["min_seconds"],
+        item_max_seconds=shot["max_seconds"], require_result=shot["require_result"],
+        tips=tuple(line.strip() for line in shot["tips"].splitlines() if line.strip()) or options.DEFAULT.tips,
+        max_samples=understand["max_samples"], max_shot_ms=int(understand["max_shot_seconds"] * 1000),
+        opening_lead_ms=understand["opening_lead_ms"], target_seconds=understand["target_seconds"],
+        max_seconds=understand["max_seconds"], coverage=data["modules"]["coverage"]["enabled"],
+        caption_font=subtitle["font"] or options.DEFAULT.caption_font, caption_size=subtitle["size"],
+        caption_outline=subtitle["outline"],
+        # Captions must clear every enabled platform's buttons, so use the strictest safe zone.
+        safe_side=max(item["side"] for item in enabled), safe_top=max(item["top"] for item in enabled),
+        caption_bottom=max(item["bottom"] for item in enabled),
+        cover_min=cover["min_chars"], cover_max=cover["max_chars"],
+        platforms=tuple(options.Platform(item["name"], item.get("tone", ""), item["title_max"], item["tags_max"],
+                                         item.get("body", False), item.get("cover", "9:16")) for item in enabled),
+        shop={key: shop[key] for key in ("name", "industry", "address", "visit", "points", "voice", "avoid") if shop.get(key)}
+        if shop and module("copy")["use_brand"] else {},
+        wording_rules=rules if data["modules"]["wording"]["enabled"] else (),
+        edge_voice=edge.get("voice") or options.DEFAULT.edge_voice,
+    )
+
+
+def build_router(settings, log):
+    def chain(capability):
+        out = []
+        for provider in settings.route(capability):
+            component = environment.FOR_PROVIDER.get(provider["kind"])
+            if component and environment.check(environment.BY_ID[component])[0] == "missing":
+                log(f"· {provider['name']} 缺少{environment.BY_ID[component]['name']}，这次跳过")
+                continue
+            key = ""
+            if catalog.KINDS[provider["kind"]]["key"]:
+                try:
+                    key = settings.keys.get(provider["id"])
+                except ValueError:
+                    key = ""
+                if not key:
+                    log(f"· {provider['name']} 没有 API Key，这次跳过")
+                    continue
+            out.append((provider, key))
+        return out
+    return ai.Router({capability: chain(capability) for capability in ("see", "write", "voice")}, log)
+
+
+def running(settings, job):
+    """Context for a job: options applied, model calls routed, MiniMax key available to the voice code."""
+    router = build_router(settings, job.log)
+    minimax_key = next((key for provider, key in router.routes.get("voice", []) if provider["kind"] == "minimax"), "")
+
+    class Context:
+        def __enter__(self):
+            minimax_voice.KEY_OVERRIDE = minimax_key or None
+            self.options = options.applied(build_options(settings))
+            self.options.__enter__()
+            self.routed = ai.installed(router)
+            self.routed.__enter__()
+            return router
+
+        def __exit__(self, *exc):
+            minimax_voice.KEY_OVERRIDE = None
+            self.routed.__exit__(*exc)
+            self.options.__exit__(*exc)
+    return Context()
+
+
+# ---------- projects ----------
+def library():
+    return projects.Projects()
+
+
+def summary(identifier, record):
+    result = quick_video.existing_result(record)
+    status = "draft"
+    if result:
+        status = "reshoot" if quick_video.needs_reshoot(result) else "ready"
+        if record.get("web_exported"):
+            status = "exported"
+    elif record.get("assets"):
+        status = "footage"
+    elif record.get("shot_list"):
+        status = "planned"
+    return {"id": identifier, "title": record.get("title") or "短视频项目", "topic": record.get("quick_topic", ""),
+            "status": status, "clips": len([item for item in record.get("assets", []) if not item.get("quick_cut")]),
+            "duration": result["duration"] if result else None, "cover": cover_image(result) if result else "",
+            "updated": record.get("web_updated") or 0}
+
+
+def cover_image(result):
+    """A picture for the video card: the shot the copywriter chose for the cover, else the first frame."""
+    folder = Path(result["video"]).parent
+    plan, copy = result.get("plan") or [], result.get("publish") or {}
+    beat = copy.get("cover_beat") or 0
+    if 1 <= beat <= len(plan) and (folder / "候选镜头" / f"{plan[beat - 1]['shot']}.jpg").is_file():
+        return str(folder / "候选镜头" / f"{plan[beat - 1]['shot']}.jpg")
+    frame = folder / "frames" / "0001.jpg"
+    return str(frame) if frame.is_file() else ""
+
+
+def detail(identifier, record):
+    out = summary(identifier, record)
+    out["shot_list"] = record.get("shot_list")
+    out["shot_list_text"] = shot_list.text(record["shot_list"]) if record.get("shot_list") else ""
+    out["list_applies"] = shot_list.applies(record.get("shot_list"), record.get("quick_topic", ""))
+    out["assets"] = [{"path": item["path"], "name": item["name"], "seconds": item["seconds"]}
+                     for item in record.get("assets", []) if not item.get("quick_cut")]
+    result = quick_video.existing_result(record)
+    if result:
+        folder = Path(result["video"]).parent
+        candidates = {}
+        try:
+            candidates, _ = quick_video.load_candidates(result)
+        except ValueError:
+            pass
+        out["result"] = {
+            "video": result["video"], "title": result["title"], "duration": result["duration"], "voice": result["voice"],
+            "missing": result["missing"], "plan": result.get("plan", []), "checklist": result.get("checklist", []),
+            "unclear": shot_list.unclear(result.get("checklist") or []), "summary": shot_list.summary(result.get("checklist") or []),
+            "publish": result.get("publish"), "publish_error": result.get("publish_error", ""),
+            "wording": result.get("wording", []), "services": result.get("services", []), "folder": str(folder),
+            "timeline": timeline(folder), "exported": record.get("web_exported", ""),
+            "candidates": [{"id": key, "phase": item["phase"], "action": item["action"], "description": item["description"],
+                            "image": str(folder / "候选镜头" / f"{key}.jpg"), "budget": quick_video.shot_budget(candidates, key, False)}
+                           for key, item in candidates.items()],
+        }
+    return out
+
+
+def timeline(folder):
+    """Start and end second of each sentence in the finished video, from its production list."""
+    try:
+        clips = json.loads((folder / "制作清单.json").read_text(encoding="utf-8"))["clips"]
+    except (OSError, ValueError, KeyError):
+        return []
+    return [[round(clip["start_frame"] / p.FPS, 2), round(clip["end_frame"] / p.FPS, 2)] for clip in clips]
+
+
+def change(identifier, update):
+    """Apply update(record) to the latest saved projects file and save it."""
+    shelf = library()
+    if identifier not in shelf.entries:
+        raise ValueError("没有这个视频项目。")
+    record = shelf.entries[identifier]
+    result = update(record)
+    record["web_updated"] = time.time()
+    shelf.save()
+    return result
+
+
+def create(title):
+    shelf = library()
+    previous = shelf.entries.get(shelf.active, {})
+    record = projects.new_project(title.strip()[:40] or "新视频", previous)
+    record["web_updated"] = time.time()
+    return shelf.add(record)
+
+
+def edit(identifier, values):
+    def update(record):
+        if "title" in values:
+            title = " ".join(str(values["title"]).split())[:40]
+            if not title:
+                raise ValueError("标题不能为空。")
+            record["title"] = title
+        if "topic" in values:
+            topic = " ".join(str(values["topic"]).split())
+            if len(topic) > 240:
+                raise ValueError("主题最多 240 字，用一句话说清楚就好。")
+            record["quick_topic"] = topic
+    change(identifier, update)
+
+
+def add_assets(identifier, paths):
+    added, errors = 0, []
+    infos = []
+    for path in paths:
+        try:
+            infos.append(p.clip_info(path))
+        except (ValueError, OSError) as error:
+            errors.append(str(error).splitlines()[0])
+
+    def update(record):
+        nonlocal added
+        known = {item["path"] for item in record["assets"]}
+        for info in infos:
+            if info["path"] not in known:
+                record["assets"].append(info)
+                known.add(info["path"])
+                added += 1
+    change(identifier, update)
+    return added, errors
+
+
+def remove_asset(identifier, path):
+    change(identifier, lambda record: record.__setitem__("assets", [item for item in record["assets"] if item["path"] != path]))
+
+
+def upload_target(identifier, name):
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(name).name).strip(" .") or "素材.mp4"
+    if Path(clean).suffix.lower() not in p.VIDEO_TYPES:
+        raise ValueError(f"请选择常见的视频文件：{clean}")
+    folder = UPLOADS / identifier
+    folder.mkdir(parents=True, exist_ok=True)
+    target, number = folder / clean, 2
+    while target.exists():
+        target = folder / f"{Path(clean).stem}-{number}{Path(clean).suffix}"
+        number += 1
+    return target
+
+
+def pick_files():
+    """A native file dialog on this computer (the page cannot see file paths). Runs in its own process."""
+    script = ("import json, tkinter as tk; from tkinter import filedialog; root = tk.Tk(); root.withdraw(); "
+              "root.attributes('-topmost', True); "
+              f"print(json.dumps(list(filedialog.askopenfilenames(title='选择实拍视频', filetypes=[('视频', '{' '.join('*' + s for s in sorted(p.VIDEO_TYPES))}'), ('全部文件', '*.*')]))))")
+    try:
+        output = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=900).stdout
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"打不开选择文件的窗口：{error}") from None
+    try:
+        return json.loads(output.strip().splitlines()[-1]) if output.strip() else []
+    except ValueError:
+        raise ValueError("选择文件的窗口没有返回结果。") from None
+
+
+# ---------- jobs ----------
+def make_shot_list(settings, identifier, job):
+    record = library().entries.get(identifier)
+    topic = (record or {}).get("quick_topic", "").strip()
+    if not topic:
+        raise ValueError("先写一句这条视频想讲什么。")
+    with running(settings, job) as router:
+        job.progress("正在写拍摄清单…", 20)
+        listing = shot_list.make(router, topic)
+    change(identifier, lambda record: record.__setitem__("shot_list", listing))
+    return {"items": len(listing["items"]), "services": router.summary()}
+
+
+def generate(settings, identifier, job):
+    record = library().entries.get(identifier)
+    if record is None:
+        raise ValueError("没有这个视频项目。")
+    topic = record.get("quick_topic", "").strip()
+    if not topic:
+        raise ValueError("先在第一步写一句这条视频想讲什么。")
+    if not [item for item in record["assets"] if not item.get("quick_cut")]:
+        raise ValueError("先在第二步放入拍好的视频。")
+    environment.require("ffmpeg")
+    project = deepcopy(record)
+    steps = ("读取", "逐秒看素材", "对照拍摄清单", "写旁白", "切出", "合成第", "对齐", "准备镜头", "合成 MP4", "写各平台")
+    with running(settings, job) as router:
+        def progress(note):
+            done = next((index for index, word in enumerate(steps) if word in note), None)
+            job.progress(note, 5 + (done or 0) * 9)
+        result, _ = quick_video.make(project, topic, progress)
+    return finish(identifier, project, result, router)
+
+
+def remake(settings, identifier, edits, job):
+    record = library().entries.get(identifier)
+    result = quick_video.existing_result(record or {})
+    if not result:
+        raise ValueError("这条视频还没有生成过。")
+    candidates, _ = quick_video.load_candidates(result)
+    for edit_ in edits:
+        if edit_.get("shot") not in candidates:
+            raise ValueError("有一句用的镜头已经不存在，请重新选择。")
+    project = deepcopy(record)
+    with running(settings, job) as router:
+        fresh, _ = quick_video.remake(project, result, [{"shot": item["shot"], "line": str(item["line"])} for item in edits],
+                                      lambda note: job.progress(note))
+    return finish(identifier, project, fresh, router)
+
+
+def finish(identifier, project, result, router):
+    result["services"] = router.summary()
+    record_file = Path(result["video"]).parent / "一键成片.json"
+    try:
+        saved = json.loads(record_file.read_text(encoding="utf-8"))
+        saved["services"] = result["services"]
+        p.write_json(record_file, saved)
+    except (OSError, ValueError):
+        pass
+
+    def update(record):
+        record.update({key: project[key] for key in ("assets", "rows", "title", "voice_provider") if key in project})
+        record.update(quick_result=result, quick_delivery={}, web_exported="")
+    change(identifier, update)
+    return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
+
+
+def export(settings, identifier, folder=""):
+    record = library().entries.get(identifier)
+    result = quick_video.existing_result(record or {})
+    if not result:
+        raise ValueError("这条视频还没有生成过。")
+    default = settings.module("export")[1]["folder"]
+    parent = Path(folder or default or EXPORTS)
+    parent.mkdir(parents=True, exist_ok=True)
+    with options.applied(build_options(settings)):
+        target = publish.export(result, parent)
+    change(identifier, lambda record: record.__setitem__("web_exported", str(target)))
+    return str(target)
+
+
+def open_folder(path):
+    path = Path(path)
+    if not path.exists():
+        raise ValueError("这个文件夹已经不在了。")
+    if os.name == "nt":
+        os.startfile(path)  # noqa: S606 - opening a folder the user just exported in Explorer
+        return "已在资源管理器里打开。"
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, str(path)])
+    return f"文件夹位置：{path}"
+
+
+def media_roots():
+    return [p.OUTPUT.resolve(), UPLOADS.resolve(), (p.STATE / "thumbs").resolve()]
+
+
+def asset_thumb(path):
+    return p.thumbnail(p.clip_info(path))

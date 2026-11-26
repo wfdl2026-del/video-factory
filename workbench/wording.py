@@ -22,10 +22,19 @@ RULES = (
 PATTERNS = [(re.compile(pattern), reason) for pattern, reason in RULES]
 
 
+def patterns():
+    """Built-in rules, or the rules the console's 违规词库 settings chose for the running job."""
+    from . import options
+    rules = options.get().wording_rules
+    if rules is None:
+        return PATTERNS
+    return [(re.compile(pattern), reason) for pattern, reason in rules]
+
+
 def check(text):
     """Flagged phrases in one piece of text, each as (phrase, reason), in reading order."""
     found = []
-    for pattern, reason in PATTERNS:
+    for pattern, reason in patterns():
         for match in pattern.finditer(text or ""):
             found.append((match.start(), match.group(0), reason))
     seen = set()

@@ -8,12 +8,12 @@ from .. import publish, wording
 
 # Each capability is a job the pipeline hands to a model service. A route picks a primary and a backup service.
 CAPABILITIES = (
-    {"id": "see", "name": "看素材画面", "use": "选片、清单核对"},
-    {"id": "video", "name": "看整段视频", "use": "对标拆解"},
-    {"id": "write", "name": "写清单和文案", "use": "拍摄清单、旁白、各平台文案"},
+    {"id": "see", "name": "看素材画面", "use": "看素材、选镜头、写旁白、清单核对（这些调用要发图片）"},
+    {"id": "video", "name": "看整段视频", "use": "对标拆解（第 3 步开始用）"},
+    {"id": "write", "name": "写清单和文案", "use": "拍摄清单、各平台文案和封面标题（只发文字）"},
     {"id": "voice", "name": "配音", "use": "成片旁白"},
-    {"id": "asr", "name": "语音转文字", "use": "对标视频的文案"},
-    {"id": "cover", "name": "封面标题", "use": "封面上的 4 到 12 字标题"},
+    {"id": "asr", "name": "语音转文字", "use": "对标视频的文案（第 3 步开始用）"},
+    {"id": "cover", "name": "封面标题", "use": "目前随文案一起由「写清单和文案」生成"},
 )
 CAPABILITY_IDS = tuple(item["id"] for item in CAPABILITIES)
 # A route for "cover" may use any service that can write.

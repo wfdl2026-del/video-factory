@@ -68,7 +68,7 @@ const NAV = [
 function renderRail() {
   $("#rail").innerHTML = `<div class="logo"><span class="logo-mark">${I("clapperboard")}</span><div>视频工作台<small>门店短视频生产</small></div></div>` +
     NAV.map(([g, items]) => `<div class="group">${g}</div>` + items.map(([id, ic, label]) =>
-      `<button class="nav" data-go="${id}" ${UI.route === id ? 'aria-current="page"' : ""}>${I(ic)}<span>${label}</span>${PLANNED[id] ? `<span class="tag">第 ${PLANNED[id].step} 步</span>` : id === "environment" && missingCount() ? `<span class="badge">${missingCount()}</span>` : ""}</button>`).join("")).join("") +
+      `<button class="nav" data-go="${id}" ${(UI.route === "project" ? "projects" : UI.route) === id ? 'aria-current="page"' : ""}>${I(ic)}<span>${label}</span>${PLANNED[id] ? `<span class="tag">第 ${PLANNED[id].step} 步</span>` : id === "environment" && missingCount() ? `<span class="badge">${missingCount()}</span>` : ""}</button>`).join("")).join("") +
     `<div class="rail-foot"><span class="live">本机服务运行中</span><span>v${esc(ST.env.version)} · 设置只存在这台电脑上</span></div>`;
 }
 function missingCount() { return (ST.components || []).filter(c => c.state === "missing" && c.installable).length; }
@@ -95,8 +95,8 @@ PAGES.overview = () => {
   blocked.forEach(m => todo.push(["link-2", `「${m.name}」需要${m.needs.filter(c => !routeOk(c)).map(capName).join("、")}，还没有可用的服务`, "models"]));
   if (!ST.shops.length) todo.push(["store", "还没有填门店资料，文案只能描述画面，讲不出卖点", "brand"]);
   if (!ST.modules.feishu.values.folder && ST.modules.feishu.enabled) todo.push(["send", "飞书交付开着，但还没填目标文件夹", "modules"]);
-  return phead("总览", "这一版先上线配置中心：模型服务、功能模块、发布平台、门店资料和违规词。做视频暂时还在原工作台里。",
-    `<button class="btn" data-act="legacy">${I("app-window")}打开原工作台做视频</button><button class="btn primary" data-go="models">${I("clipboard-paste")}粘贴 Key 添加服务</button>`) + `
+  return phead("总览", "做视频在「视频项目」里，按这里配好的服务和模块运行。剪映精修和飞书交付暂时还在原工作台。",
+    `<button class="btn" data-go="models">${I("clipboard-paste")}粘贴 Key 添加服务</button><button class="btn primary" data-sv-new>${I("plus")}新建视频</button>`) + `
   <div class="grid g4">
     <div class="card kpi"><span class="l">${I("cpu")}可用服务</span><span class="v">${ready}</span><span class="s">共 ${ST.providers.length} 个，已停用 ${ST.providers.filter(p => !p.enabled).length} 个</span></div>
     <div class="card kpi"><span class="l">${I("blocks")}已开启模块</span><span class="v">${on.length}</span><span class="s">共 ${mods.length} 个${blocked.length ? `，<b style="color:var(--bad)">${blocked.length} 个缺服务</b>` : ""}</span></div>
@@ -135,7 +135,7 @@ PAGES.models = () => {
     `<button class="btn primary" data-act="addprov">${I("clipboard-paste")}粘贴 Key 添加服务</button>`) + `
   <div class="card"><div class="hd"><div class="t"><h2>能力分配</h2><span class="small muted">只列出支持这项能力的服务，改了马上保存</span></div></div><div class="tw"><table class="t"><thead><tr><th style="width:30%">能力</th><th>首选</th><th>备用</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></div>
   <div class="card"><div class="hd"><div class="t"><h2>服务</h2>${badge("", ST.providers.length + " 个")}</div><span class="small muted">Key 存在 Windows 凭据管理器里，不进设置文件，也不会被导出</span></div>${list}</div>
-  <p class="small muted">说明：这一版先保存配置。生成视频接入这里的选择是第 2 步，在那之前原工作台仍按原来的方式调用 Codex 和配音。</p>`;
+  <p class="small muted">网页里生成视频时按这里的分配调用；首选失败会换备用，并在视频的「这次用到的服务」里写明原因。原工作台仍按原来的方式调用 Codex 和配音。</p>`;
 };
 AFTER.models = () => {
   $$("[data-route]").forEach(el => el.onchange = () => { const cap = el.dataset.route, slot = +el.dataset.slot, pair = [...(ST.routes[cap] || ["", ""])];
@@ -347,7 +347,7 @@ PAGES.brand = () => {
     <div class="field"><label for="sh-avoid">不要出现的词</label><input id="sh-avoid" class="in" data-sh="avoid" value="${esc(s.avoid)}" placeholder="用顿号隔开"></div>
   </div></div><div class="ft"><button class="btn" data-act="delshop" style="margin-right:auto;color:var(--bad)">${I("trash-2")}删除这家</button></div></div>
   <div class="card"><div class="hd"><h2>门店</h2></div>${list.map((x, i) => `<div class="qitem" data-si="${i}" style="cursor:pointer;${i === UI.shop ? "background:var(--sunken)" : ""}"><span class="ico">${I("store")}</span><div><b>${esc(x.name || "新门店")}</b><p class="small muted">${esc(x.industry || "")}</p></div>${x.default ? badge("ok", "默认") : "<span></span>"}</div>`).join("")}</div></div>
-  <p class="small muted">说明：文案接入门店资料是第 2 步，在这之前先把资料填好。</p>`;
+  <p class="small muted">网页里生成视频时，默认门店的资料会带进各平台文案（「功能模块 → 多平台文案」里可以关）。</p>`;
 };
 AFTER.brand = () => $$("[data-sh]").forEach(el => el.oninput = el.onchange = () => { const s = UI.shopDraft[UI.shop]; s[el.dataset.sh] = el.dataset.sh === "points" ? el.value.split("\n") : el.value; });
 

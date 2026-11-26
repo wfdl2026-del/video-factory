@@ -68,8 +68,8 @@ def show(result, prepared):
     copy = result.get("publish")
     if copy:
         print(f"封面标题：{copy['cover_title']}")
-        for name in publish.PLATFORMS:
-            print(f"【{name}】" + publish.platform_text(name, copy["platforms"][name]).replace("\n\n", " ｜ "))
+        for name, item in copy["platforms"].items():
+            print(f"【{name}】" + publish.platform_text(name, item).replace("\n\n", " ｜ "))
     else:
         print(result.get("publish_error"))
     print("疑似违规：" + ("；".join(result["wording"]) or "无"))

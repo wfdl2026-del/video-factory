@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import pipeline as p, segments, shot_labels
+from . import options, pipeline as p, segments, shot_labels
 
 
 VERSION = 2
@@ -86,7 +86,7 @@ def sources(project):
 
 
 def sample_plan(start, end):
-    step = max(MIN_STEP_MS, math.ceil((end - start) / MAX_SAMPLES / 100) * 100)
+    step = max(MIN_STEP_MS, math.ceil((end - start) / options.get().max_samples / 100) * 100)
     times = list(range(start + step // 2, end, step))
     return step, times
 

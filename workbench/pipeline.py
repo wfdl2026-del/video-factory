@@ -17,7 +17,7 @@ import time
 import uuid
 import wave
 
-from . import minimax_voice
+from . import minimax_voice, options
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -301,7 +301,7 @@ def voice_profile(provider):
     if provider == "minimax":
         return [provider, minimax_voice.VOICE_ID, minimax_voice.MODEL, SAMPLE_RATE]
     if provider == "edge":
-        return [provider, EDGE_VOICE, SAMPLE_RATE]
+        return [provider, options.get().edge_voice, SAMPLE_RATE]
     return [provider, file_hash(ROOT / "workbench" / "voice.ps1"), SAMPLE_RATE]
 
 
@@ -315,6 +315,8 @@ def signature(project):
 
 
 def synthesize_windows(requests, scratch):
+    if os.name != "nt":
+        raise ValueError("Windows 本机语音只能在 Windows 上用。")
     job = scratch / "voice-request.json"
     write_json(job, {"items": requests})
     script = (ROOT / "workbench" / "voice.ps1").read_text(encoding="utf-8-sig")
@@ -353,7 +355,7 @@ def synthesize_edge(requests, scratch, progress):
     for index, request in enumerate(requests, 1):
         progress(f"Edge 在线语音正在合成第 {index}/{len(requests)} 句…")
         try:
-            asyncio.run(edge_tts.Communicate(request["text"], EDGE_VOICE).save(str(source)))
+            asyncio.run(edge_tts.Communicate(request["text"], options.get().edge_voice).save(str(source)))
             run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
                 "-ac", "1", "-ar", SAMPLE_RATE, "-c:a", "pcm_s16le", request["path"], timeout=30)
         except Exception as error:
@@ -385,13 +387,16 @@ def cached_speech(pairs, profile, scratch, progress):
     jobs = list(missing.values())
     voice = VOICE_OPTIONS[provider]
     if jobs:
-        if provider == "minimax":
-            voice = synthesize_minimax(jobs, scratch, progress)
-        elif provider == "edge":
-            voice = synthesize_edge(jobs, scratch, progress)
-        else:
-            progress(f"Windows 本机语音正在合成 {len(jobs)} 句新旁白…")
-            voice = synthesize_windows(jobs, scratch)
+        try:
+            if provider == "minimax":
+                voice = synthesize_minimax(jobs, scratch, progress)
+            elif provider == "edge":
+                voice = synthesize_edge(jobs, scratch, progress)
+            else:
+                progress(f"Windows 本机语音正在合成 {len(jobs)} 句新旁白…")
+                voice = synthesize_windows(jobs, scratch)
+        except ValueError as error:
+            raise VoiceError(str(error)) from None
         for target, request in missing.items():
             path = Path(request["path"])
             if not wav_length(path):
@@ -482,6 +487,14 @@ def same_narration(pairs, voice_key, runs):
     return None
 
 
+class DurationError(ValueError):
+    """The narration cannot be fitted into the asked length."""
+
+
+class VoiceError(ValueError):
+    """The chosen voice service could not read the narration; another voice may."""
+
+
 def fit_duration(cuts, frames, audio, bounds):
     lower, upper = bounds
     seconds = frames / FPS
@@ -491,7 +504,7 @@ def fit_duration(cuts, frames, audio, bounds):
     target = round((lower + 1 if seconds < lower else upper - 1) * FPS)
     tempo = frames / target
     if not 0.80 <= tempo <= 1.25:
-        raise ValueError("自动文案的配音时长偏离 20–30 秒。请用一句话聚焦一个主题后重新生成。")
+        raise DurationError(f"自动文案的配音时长偏离 {lower:g}–{upper:g} 秒。请用一句话聚焦一个主题后重新生成。")
     staged = audio.with_name("旁白调速.wav")
     run("ffmpeg", "-v", "error", "-y", "-i", audio,
         "-af", f"atempo={tempo:.8f},apad,atrim=end_sample={target * SAMPLES_PER_FRAME}", staged)

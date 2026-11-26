@@ -268,7 +268,7 @@ class PublishWindow:
             return
         tabs = ttk.Notebook(panel)
         tabs.pack(fill="both", expand=True)
-        for name in publish.PLATFORMS:
+        for name in result["publish"]["platforms"]:
             page = tk.Frame(tabs, bg="#ffffff", padx=8, pady=8)
             tabs.add(page, text=name)
             text = tk.Text(page, wrap="char", height=14, font=("Microsoft YaHei UI", 10), relief="flat",

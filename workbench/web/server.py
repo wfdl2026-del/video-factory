@@ -14,10 +14,10 @@ import re
 import secrets
 import subprocess
 import sys
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from .. import pipeline as p
-from . import catalog, environment, providers
+from . import catalog, environment, providers, studio
 from .jobs import Jobs
 from .keystore import default_store, hint
 from .settings import Settings
@@ -140,6 +140,83 @@ class Console:
         if route == ("POST", "legacy"):
             self.legacy()
             return {"message": "原工作台正在打开。"}
+        if parts[:1] == ["projects"]:
+            return self.projects(method, parts[1:], body)
+        raise LookupError
+
+    # ---------- videos ----------
+    def media(self, path):
+        """URL the page uses for a file under the workbench's own folders (videos, frames, thumbnails)."""
+        return f"/media?path={quote(str(path))}&t={self.token}" if path else ""
+
+    def project_view(self, identifier):
+        shelf = studio.library()
+        if identifier not in shelf.entries:
+            raise ValueError("没有这个视频项目。")
+        out = studio.detail(identifier, shelf.entries[identifier])
+        out["cover"] = self.media(out["cover"])
+        for asset in out["assets"]:
+            asset["thumb"] = f"/thumb?path={quote(asset['path'])}&t={self.token}"
+        if out.get("result"):
+            result = out["result"]
+            result["video_url"] = self.media(result["video"])
+            for item in result["candidates"]:
+                item["image"] = self.media(item["image"])
+        out["jobs"] = [job.view(len(job.lines)) | {"lines": job.lines[-6:]} for job in self.jobs.running()
+                       if getattr(job, "project", "") == identifier]
+        return out
+
+    def start(self, identifier, kind, title, work):
+        busy = [job for job in self.jobs.running() if getattr(job, "project", "") == identifier]
+        if busy:
+            return {"job": busy[0].id}
+        if kind == "generate" and self.jobs.running("generate"):
+            raise ValueError("另一条视频正在生成，等它完成再开始（同时生成的条数在「系统」里设置，现在是 1 条）。")
+        job = self.jobs.start(kind, title, work)
+        job.project = identifier
+        return {"job": job.id}
+
+    def projects(self, method, parts, body):
+        s = self.settings
+        if not parts:
+            if method == "GET":
+                shelf = studio.library()
+                rows = [studio.summary(key, record) for key, record in shelf.entries.items()]
+                for row in rows:
+                    row["cover"] = self.media(row["cover"])
+                    row["busy"] = any(getattr(job, "project", "") == row["id"] for job in self.jobs.running())
+                return {"projects": sorted(rows, key=lambda row: row["updated"], reverse=True)}
+            if method == "POST":
+                return {"id": studio.create(str(body.get("title", "")))}
+        identifier, rest = parts[0], parts[1:]
+        if not rest:
+            if method == "GET":
+                return self.project_view(identifier)
+            if method == "PATCH":
+                studio.edit(identifier, body)
+                return self.project_view(identifier)
+        action = rest[0]
+        if action == "assets" and method == "DELETE":
+            studio.remove_asset(identifier, body.get("path", ""))
+            return self.project_view(identifier)
+        if action == "pick" and method == "POST":
+            added, errors = studio.add_assets(identifier, studio.pick_files())
+            return {"added": added, "errors": errors, **self.project_view(identifier)}
+        if action == "shot-list" and method == "POST":
+            return self.start(identifier, "shot_list", "出拍摄清单", lambda job: studio.make_shot_list(s, identifier, job))
+        if action == "generate" and method == "POST":
+            return self.start(identifier, "generate", "生成视频", lambda job: studio.generate(s, identifier, job))
+        if action == "remake" and method == "POST":
+            edits = body.get("edits") or []
+            return self.start(identifier, "generate", "按修改重新生成", lambda job: studio.remake(s, identifier, edits, job))
+        if action == "export" and method == "POST":
+            return {"folder": studio.export(s, identifier, body.get("folder", ""))}
+        if action == "open" and method == "POST":
+            return {"message": studio.open_folder(body.get("path", ""))}
+        if action == "legacy" and method == "POST":
+            studio.library().activate(identifier)
+            self.legacy()
+            return {"message": "原工作台正在打开这条视频，剪映精修和飞书交付在那里做。"}
         raise LookupError
 
     def provider(self, provider_id):
@@ -204,14 +281,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.FORBIDDEN, {"error": "只接受本机访问。"})
         url = urlparse(self.path)
         path = url.path
+        query = dict(parse_qsl(url.query))
+        if path.startswith("/api/") and method == "PUT" and path.endswith("/upload"):
+            return self.upload(path, query)
         if path.startswith("/api/"):
-            return self.api(method, path, dict(parse_qsl(url.query)))
+            return self.api(method, path, query)
+        if path in ("/media", "/thumb") and method == "GET":
+            return self.media(path, query)
         if method != "GET":
             return self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支持这个操作。"})
         if path in ("/", "/index.html"):
             page = (STATIC / "index.html").read_text(encoding="utf-8").replace("__TOKEN__", self.console.token)
             return self.send(HTTPStatus.OK, page.encode("utf-8"), "text/html; charset=utf-8", {
-                "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; "
                                            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'"})
         target = (STATIC / path.lstrip("/")).resolve()
         if not target.is_relative_to(STATIC.resolve()) or not target.is_file():
@@ -220,6 +302,90 @@ class Handler(BaseHTTPRequestHandler):
         if kind.startswith("text/") or kind.endswith("javascript"):
             kind += "; charset=utf-8"
         self.send(HTTPStatus.OK, target.read_bytes(), kind)
+
+    def upload(self, path, query):
+        """PUT /api/projects/<id>/upload?name=…: the file body is streamed to disk, then added as footage."""
+        if not secrets.compare_digest(self.headers.get("X-WB-Token", ""), self.console.token):
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "页面已过期，请刷新。"})
+        identifier = path.strip("/").split("/")[2]
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            if identifier not in studio.library().entries:
+                raise ValueError("没有这个视频项目。")
+            if not 0 < length <= studio.MAX_UPLOAD:
+                raise ValueError("文件是空的或超过 8 GB。")
+            target = studio.upload_target(identifier, query.get("name", ""))
+        except ValueError as error:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+        partial = target.with_name(target.name + ".part")
+        remaining = length
+        with partial.open("wb") as stream:
+            while remaining:
+                chunk = self.rfile.read(min(1 << 20, remaining))
+                if not chunk:
+                    break
+                stream.write(chunk)
+                remaining -= len(chunk)
+        if remaining:
+            partial.unlink(missing_ok=True)
+            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "上传中断了，请重试。"})
+        partial.replace(target)
+        added, errors = studio.add_assets(identifier, [target])
+        if errors:
+            target.unlink(missing_ok=True)
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": errors[0]})
+        return self.send_json(HTTPStatus.OK, {"added": added, "name": target.name})
+
+    def media(self, path, query):
+        """Files under the workbench's own folders, with Range support so the video player can seek."""
+        if not secrets.compare_digest(query.get("t", ""), self.console.token):
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "页面已过期，请刷新。"})
+        try:
+            target = Path(query.get("path", "")).resolve()
+            if path == "/thumb":
+                known = {item["path"] for record in studio.library().entries.values() for item in record.get("assets", [])}
+                if str(target) not in known:
+                    raise ValueError
+                target = studio.asset_thumb(target)
+            elif not any(target.is_relative_to(root) for root in studio.media_roots()) or not target.is_file():
+                raise ValueError
+        except (ValueError, OSError):
+            return self.send_json(HTTPStatus.NOT_FOUND, {"error": "没有这个文件。"})
+        size = target.stat().st_size
+        kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        start, end = 0, size - 1
+        ranged = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        if ranged and size:
+            first, last = ranged.groups()
+            if first:
+                start, end = int(first), min(int(last) if last else size - 1, size - 1)
+            elif last:
+                start, end = max(0, size - int(last)), size - 1
+            if start > end:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+        self.send_response(HTTPStatus.PARTIAL_CONTENT if ranged else HTTPStatus.OK)
+        self.send_header("Content-Type", kind)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if ranged:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with target.open("rb") as stream:
+            stream.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = stream.read(min(1 << 20, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                remaining -= len(chunk)
 
     def api(self, method, path, query=None):
         if not secrets.compare_digest(self.headers.get("X-WB-Token", ""), self.console.token):
