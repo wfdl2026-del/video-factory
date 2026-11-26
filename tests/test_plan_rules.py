@@ -257,6 +257,19 @@ class Choose(unittest.TestCase):
         self.assertIn("建议补拍：缺成品蛋液近景", str(result))
         self.assertEqual(len(result.selection["attempts"]), 3)
 
+    def test_three_failed_tries_with_a_named_step_unfilmed_end_in_a_reshoot_list(self):
+        # Florist rerun: the planner kept pairing two segments of one arranging shot, and the topic's 修剪 and
+        # 包好 were never filmed; the person needs what to film, not "try again".
+        footage = egg_footage()
+        alike = {**{key: [] for key in footage}, "C03": ["C05"], "C05": ["C03"]}
+        bad = self.reply([beat("C02", 2, "敲蛋", "鸡蛋在碗边轻轻一磕，蛋液滑进碗里"), beat("C03", 3, "搅打", "打蛋器贴着碗底快速搅动"),
+                          beat("C05", 4, "再搅", "换个角度接着搅，蛋液越来越细")], unrelated=["C06"])
+        bad["topic_steps"] = [{"step": "磕开", "shot": "C02"}, {"step": "加盐", "shot": ""}]
+        result, prompts, _ = self.run_choose(footage, [bad, bad, bad], alike)
+        self.assertEqual(len(prompts), 3)
+        self.assertIsInstance(result, q.Shortage)
+        self.assertIn("主题里的「加盐」没拍到", str(result))
+
     def test_three_failed_tries_with_few_pictures_end_in_a_reshoot_list(self):
         footage = {key: value for key, value in egg_footage().items() if key in ("C02", "C03")}
         bad = self.reply([beat("C03", 3, "搅打"), beat("C02", 2, "敲蛋")])

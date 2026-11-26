@@ -76,7 +76,9 @@ PLAN_PROMPT = """为用户剪一条 {low} 到 {high} 秒的中文竖屏实拍短
    step 填这段画面在实际做事过程里是第几步（1、2、3…，越晚越大），开场之后各段的 step 必须越来越大；
    同一段原片里的两个片段，原片里先发生的必须排在前面。
    优先用同一次拍摄、同一件物品把过程讲完整，不要在两件不同的物品或材料之间来回跳。
-   item 用 2 到 8 个字写这段画面里正在处理的那件具体物品的样子（例如“粉色芍药花束”“白碗里的蛋液”），同一件物品写法相同。
+   item 用 2 到 8 个字标出这段画面处理的是哪一件具体的东西，用来判断前后是不是同一件：同一件东西在过程里变了样子，
+   写法也不变（蛋液倒进锅煎成蛋饼再装盘，都写“这份蛋液”；花枝扎成花束，都写“粉色芍药”）；
+   只有换成另一件同类的东西（另一束花、另一碗蛋液、另一个杯坯）才换写法。
 3. shows 用 2 到 6 个字写这段画面表达的动作或结果。表达同一件事的片段写法必须相同，例如两个机位拍的搅打都写“搅打”。
    同一个 shows 只能出现一次：换机位、换素材重拍同一个动作也算重复，只留最清楚的一段。
    每个片段标了 picture 编号，编号相同的片段是同一个画面或同一个动作的延续，同一个编号最多选一段。
@@ -616,9 +618,9 @@ def choose(project, topic, progress):
                         attempts[best[2]]["problem"] += "（三版都没完全通过，用了这一版）"
                         return (*best[1], candidates, checked, thumbs, binary, record(best[1][1], True))
                     relevant = {groups[identifier] for identifier in candidates if identifier not in unrelated}
-                    # Three plans that never reached a few seconds of narration mean too little footage, not a
-                    # model that needs another go: say what to film.
-                    if len(relevant) < 3 or thin:
+                    # Three plans that never reached a few seconds of narration, or a topic step nobody filmed,
+                    # mean too little footage, not a model that needs another go: say what to film.
+                    if len(relevant) < 3 or thin or any(not shot for _, shot in named):
                         raise Shortage(shortage(candidates, groups, unrelated, step_gaps(named, missing)),
                                        record(beats, False)) from error
                     raise PlanError(f"选片未完成：三版分镜都没通过检查，最后一版的问题是：{error}"
