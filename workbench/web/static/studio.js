@@ -87,7 +87,8 @@ function stepPlan() {
       <textarea id="sv-topic" class="ta" rows="3" placeholder="例如：我们理发店给男顾客剪一款清爽短发">${esc(d.topic)}</textarea>
       <span class="small muted">一句话写清在哪儿、给谁、做什么。门店资料在「品牌与门店」里，写文案时自动带上。</span>
       <button class="btn ${items.length ? "" : "primary"}" data-sv-makelist ${SV.job && SV.job.status === "running" ? "disabled" : ""}>${I("sparkles")}${items.length ? "按主题重出清单" : "出拍摄清单"}</button>
-      <p class="small muted">用「${esc(routeName("write"))}」写清单。</p></div></div>
+      <p class="small muted">用「${esc(routeName("write"))}」写清单${d.template ? `，按模板「${esc(d.template.name)}」的结构` : ""}。</p></div></div>
+      ${typeof templatePicker === "function" ? templatePicker() : ""}
       <button class="btn primary" data-sv-step="2">${items.length ? "拍好了，放素材" : "已经拍好了，放素材"} ${I("arrow-right")}</button></div></div>`;
 }
 function routeName(cap) { const r = ST.routes[cap] || []; const pr = r.map(byId).filter(usable); return pr.length ? pr.map(p => p.name).join(" → ") : "未设置"; }
@@ -172,6 +173,9 @@ function stepResult() {
       <p class="small muted">${esc(r.voice)}。点句子左边的画面，从那一句开始播放。</p></div>
     <div class="stack">
       ${r.missing || r.unclear.length ? `<div class="card" style="border-color:var(--warn)"><div class="bd stack"><b class="row">${I("camera")}建议补拍</b>${r.missing ? `<p class="small">${esc(r.missing)}</p>` : ""}${r.unclear.map(u => `<p class="small muted">· ${esc(u)}</p>`).join("")}</div></div>` : ""}
+      ${r.similarity != null ? `<div class="card"><div class="hd"><h2>原创度</h2>${badge(r.similarity >= ST.modules.benchmark.values.similarity_alert ? "warn" : "ok", r.similarity >= ST.modules.benchmark.values.similarity_alert ? "偏像" : "通过")}</div><div class="bd stack">
+        <div class="meter"><span class="small">和对标原话相似度</span><div class="bar"><i style="width:${r.similarity}%;background:var(${r.similarity >= ST.modules.benchmark.values.similarity_alert ? "--warn" : "--ok"})"></i></div><b class="num">${r.similarity}%</b></div>
+        <p class="small muted">套用的模板「${esc(r.template)}」来自对标拆解。超过 ${ST.modules.benchmark.values.similarity_alert}% 会退回重写；三次都没降下来时保留最后一版，请在下面逐句改。</p></div></div>` : ""}
       ${cov ? `<div class="card"><div class="hd"><h2>拍摄清单核对</h2><span class="small muted">${esc(r.summary)}</span></div>${cov}</div>` : ""}
       <div class="card"><div class="hd"><div class="t"><h2>旁白和镜头</h2><span class="small muted">没改的句子沿用原来的配音和画面</span></div></div>${beats}</div>
       ${dirty ? `<div class="changed"><span>${I("pencil")} 有修改</span><div class="actions"><button class="btn sm" data-sv-undo>撤销</button><button class="btn primary sm" data-sv-remake>${I("refresh-cw")}按修改重新生成</button></div></div>`

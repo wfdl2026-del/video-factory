@@ -70,12 +70,23 @@ def tidy(value, limit):
     return re.sub(r"\s*,\s*", "，", value)[:limit]
 
 
-def make(binary, topic):
-    """A fresh shot list for this topic."""
+TEMPLATE_RULE = """
+5. 这条视频要套下面这个模板的结构：清单按它的分段顺序排，每段写 1 到 2 条，景别和秒数参考它的写法；
+   模板里的“钩子”对应开场，“痛点”“过程”对应过程，“结果”“对比”对应结果，“引导”“细节”对应细节。
+   画面要按主题拍，只借模板的结构和拍法，不照搬模板里提到的具体物品。和第 1 条冲突时以模板为准，但仍要有结果画面。
+{guide}"""
+
+
+def make(binary, topic, template=None):
+    """A fresh shot list for this topic, following a template's structure when one is chosen."""
+    from . import benchmark
+
     o = options.get()
     prompt = LIST_PROMPT.format(low=o.target_seconds, high=o.max_seconds, count_min=o.list_min, count_max=o.list_max,
                                 sec_min=o.item_min_seconds, sec_max=o.item_max_seconds,
                                 result_rule="，必须有" if o.require_result else "，拍得到时写")
+    if template:
+        prompt += TEMPLATE_RULE.format(guide=benchmark.guide(template))
     with TemporaryDirectory(prefix="video-workbench-shotlist-") as scratch:
         reply = json.loads(shot_labels.ask(binary, Path(scratch), LIST_SCHEMA,
                                            prompt + "\n\n主题：" + json.dumps(topic, ensure_ascii=False)))
@@ -89,7 +100,8 @@ def make(binary, topic):
                       "how": tidy(item["how"], 40)})
     if (o.require_result and not any(item["role"] == "结果" for item in items)) or len(items) < min(3, o.list_min):
         raise ValueError("拍摄清单没有写全开场、过程和结果，请把主题写得更具体后重试。")
-    return {"topic": topic, "items": items, "created": time.strftime("%Y-%m-%d %H:%M")}
+    return {"topic": topic, "items": items, "created": time.strftime("%Y-%m-%d %H:%M"),
+            "template": template["name"] if template else ""}
 
 
 def text(shot_list):

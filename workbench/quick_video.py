@@ -7,7 +7,7 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 
-from . import minimax_voice, moments, options, pipeline as p, publish, segments, shot_labels, shot_list
+from . import benchmark, minimax_voice, moments, options, pipeline as p, publish, segments, shot_labels, shot_list
 
 
 PREVIEW_FPS = 12
@@ -106,7 +106,9 @@ PLAN_PROMPT = """为用户剪一条 {low} 到 {high} 秒的中文竖屏实拍短
 10. 数据里有 checklist 时，它是员工拍摄前拿到的拍摄清单，covered_by 是最接近这一条的片段，
    status 是核对结果（拍到、不够清楚、没拍到），note 说明差在哪里。
    在不违反以上规则的前提下，优先用这些片段、按清单顺序讲；旁白按片段实际画面写，不够清楚的条目只写看得见的部分，
-   没拍到的部分不要假装有画面。清单里没拍到和不够清楚的条目工作台会单独列出，missing 只写清单之外还缺的画面，不缺时留空，不要写“没有缺口”之类的话。"""
+   没拍到的部分不要假装有画面。清单里没拍到和不够清楚的条目工作台会单独列出，missing 只写清单之外还缺的画面，不缺时留空，不要写“没有缺口”之类的话。
+11. 数据里有 template 时，它是这条视频要套的结构和写法（来自模板库）。在不违反以上规则的前提下，旁白按它的分段顺序和写法来写，
+   开场一句用它的钩子手法；只借结构和手法，用自己的话讲自己的画面，不照搬对标视频的原话。"""
 
 
 def placement(item, first):
@@ -187,7 +189,7 @@ def continuing(candidates):
             yield first, second
 
 
-def plan_data(topic, candidates, alike, checked=None, groups=None):
+def plan_data(topic, candidates, alike, checked=None, groups=None, template=None):
     groups = groups or pictures(candidates, alike)
     data = {"topic": topic, "shots": [{
         "id": identifier, "source": item["source"]["name"], "phase": item["phase"], "action": item["action"],
@@ -200,6 +202,8 @@ def plan_data(topic, candidates, alike, checked=None, groups=None):
         data["checklist"] = [{"number": item["number"], "role": item["role"], "what": item["what"],
                               "covered_by": item["shot"], "status": shot_list.status(item),
                               "note": item.get("note", "")} for item in checked]
+    if template:
+        data["template"] = benchmark.guide(template)
     return data
 
 
@@ -356,6 +360,13 @@ def result_gap(beats, candidates, missing, shown):
     last = candidates[beats[-1]["shot"]]
     return (f"缺少能看清最终结果的画面：建议在“{last['action']}”之后补拍做好的{last['subject']}，"
             "近景、固定机位、主体占满画面，3 秒以上。")
+
+
+def copied_share(beats, template):
+    """How much of the narration repeats the benchmark's own words (%), or None without a benchmark text."""
+    if not template or not template.get("narration"):
+        return None
+    return round(benchmark.similarity("".join(beat["line"] for beat in beats), template["narration"]) * 100)
 
 
 def topic_steps(result, candidates, unrelated):
@@ -524,7 +535,8 @@ def choose(project, topic, progress):
         progress("正在根据实拍写旁白、挑镜头…")
         schema = deepcopy(PLAN_SCHEMA)
         schema["properties"]["beats"]["items"]["properties"]["shot"]["enum"] = list(candidates)
-        data = plan_data(topic, candidates, alike, checked, groups)
+        template = project.get("template")
+        data = plan_data(topic, candidates, alike, checked, groups, template)
         o = options.get()
         chars_low, chars_high = o.narration_chars()
         prompt = (PLAN_PROMPT.format(low=o.target_seconds, high=o.max_seconds, chars_low=chars_low, chars_high=chars_high)
@@ -568,6 +580,10 @@ def choose(project, topic, progress):
                 # The last try tolerates about a second of overrun; the shot then holds its final frame.
                 soft = check_beats(beats, candidates, slack=5 if last_try else 1, groups=groups, finals=finals,
                                    required=required)
+                copied = copied_share(beats, template)
+                if copied is not None and copied >= o.similarity_alert and not last_try:
+                    raise ValueError(f"旁白和对标视频的原话太像（相似度 {copied}%，提醒线 {o.similarity_alert}%）。"
+                                     "只借模板的结构和手法，按自己的画面、用自己的话重写每一句。")
                 repeats = list(repeated_pictures(beats, candidates, looks))
                 # Without the later look-alikes the plan is still usable; keep the fullest such plan in case
                 # later tries overcorrect.
@@ -859,6 +875,8 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
               "base_missing": base_missing, "topic": topic,
               "holds": [round(cut.freeze / p.FPS, 2) for cut in prepared["cuts"]],
               "plan": plan, "checklist": list(checked), "publish": copy, "publish_error": copy_error,
+              "template": (project.get("template") or {}).get("name", ""),
+              "similarity": copied_share(beats, project.get("template")),
               "wording": publish.warnings(beats, copy), "cover_frame": cover_frame(beats, candidates, copy)}
     p.write_json(folder / "一键成片.json", {**result, "beats": beats})
     return result, prepared

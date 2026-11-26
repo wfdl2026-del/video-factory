@@ -17,7 +17,8 @@ import sys
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from .. import pipeline as p
-from . import catalog, environment, providers, studio
+from . import benchmarks, catalog, environment, providers, studio
+from .. import benchmark
 from .jobs import Jobs
 from .keystore import default_store, hint
 from .settings import Settings
@@ -142,6 +143,90 @@ class Console:
             return {"message": "原工作台正在打开。"}
         if parts[:1] == ["projects"]:
             return self.projects(method, parts[1:], body)
+        if parts[:1] == ["benchmarks"]:
+            return self.benchmarks(method, parts[1:], body)
+        if parts[:1] == ["templates"]:
+            return self.templates(method, parts[1:], body)
+        raise LookupError
+
+    # ---------- 对标拆解 and 模板库 ----------
+    def bench_job(self, identifier):
+        return next((job for job in self.jobs.running() if getattr(job, "project", "") == "bench:" + identifier), None)
+
+    def benchmarks(self, method, parts, body):
+        s = self.settings
+        if not parts:
+            if method == "GET":
+                benchmarks.expire(s)
+                return {"benchmarks": [benchmarks.summary(item, self.media, bool(self.bench_job(item["id"])))
+                                       for item in benchmark.benchmarks()],
+                        "templates": benchmark.templates()}
+        if parts == ["pick"] and method == "POST":
+            chosen = studio.pick_files()
+            if not chosen:
+                return {"id": ""}
+            identifier = benchmarks.add(chosen[0])
+            return {"id": identifier, "job": self.analyze(identifier)}
+        identifier, rest = parts[0], parts[1:]
+        if not rest:
+            if method == "GET":
+                job = self.bench_job(identifier)
+                out = benchmarks.view(benchmark.benchmark(identifier), self.media, bool(job))
+                out["job"] = job.id if job else ""
+                return out
+            if method == "DELETE":
+                if self.bench_job(identifier):
+                    raise ValueError("这条正在拆解，等它完成再删除。")
+                benchmark.delete_benchmark(identifier)
+                return {"ok": True}
+            if method == "PATCH":
+                record = benchmark.benchmark(identifier)
+                name = " ".join(str(body.get("name", "")).split())[:40]
+                if not name:
+                    raise ValueError("名字不能为空。")
+                record["name"] = name
+                benchmark.save_benchmark(record)
+                return {"ok": True}
+        action = rest[0]
+        if action == "analyze" and method == "POST":
+            return {"job": self.analyze(identifier)}
+        if action == "template" and method == "POST":
+            return benchmark.template_from_benchmark(identifier)
+        if action == "video" and method == "POST":
+            chosen = benchmark.template_from_benchmark(identifier)
+            return self.video_from(chosen, body)
+        raise LookupError
+
+    def analyze(self, identifier):
+        benchmark.benchmark(identifier)
+        running = self.bench_job(identifier)
+        if running:
+            return running.id
+        job = self.jobs.start("benchmark", "对标拆解", lambda job: benchmarks.analyze(self.settings, identifier, job))
+        job.project = "bench:" + identifier
+        return job.id
+
+    def video_from(self, chosen, body):
+        identifier = benchmarks.new_video(self.settings, chosen, body.get("topic", ""), body.get("title", ""))
+        started = self.start(identifier, "shot_list", "出拍摄清单",
+                             lambda job: studio.make_shot_list(self.settings, identifier, job))
+        return {"id": identifier, **started}
+
+    def templates(self, method, parts, body):
+        if not parts:
+            if method == "GET":
+                return {"templates": benchmark.templates()}
+            if method == "POST":
+                return benchmark.save_template(body)
+        identifier, rest = parts[0], parts[1:]
+        if not rest:
+            if method == "PUT":
+                return benchmark.save_template(body, identifier)
+            if method == "DELETE":
+                benchmark.delete_template(identifier)
+                return {"ok": True}
+        if rest == ["video"] and method == "POST":
+            return self.video_from(benchmark.template(identifier), body)
         raise LookupError
 
     # ---------- videos ----------
@@ -282,6 +367,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         query = dict(parse_qsl(url.query))
+        if path == "/api/benchmarks/upload" and method == "PUT":
+            return self.upload_benchmark(query)
         if path.startswith("/api/") and method == "PUT" and path.endswith("/upload"):
             return self.upload(path, query)
         if path.startswith("/api/"):
@@ -335,6 +422,43 @@ class Handler(BaseHTTPRequestHandler):
             target.unlink(missing_ok=True)
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": errors[0]})
         return self.send_json(HTTPStatus.OK, {"added": added, "name": target.name})
+
+    def receive(self, target, length):
+        """Stream the request body to target; False when the upload broke off."""
+        partial = target.with_name(target.name + ".part")
+        remaining = length
+        with partial.open("wb") as stream:
+            while remaining:
+                chunk = self.rfile.read(min(1 << 20, remaining))
+                if not chunk:
+                    break
+                stream.write(chunk)
+                remaining -= len(chunk)
+        if remaining:
+            partial.unlink(missing_ok=True)
+            return False
+        partial.replace(target)
+        return True
+
+    def upload_benchmark(self, query):
+        """PUT /api/benchmarks/upload?name=…: a benchmark video; its analysis starts right away."""
+        if not secrets.compare_digest(self.headers.get("X-WB-Token", ""), self.console.token):
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "页面已过期，请刷新。"})
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            if not 0 < length <= benchmarks.UPLOAD_LIMIT:
+                raise ValueError("文件是空的或超过 2 GB。")
+            target = benchmarks.upload_target(query.get("name", ""))
+        except ValueError as error:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+        if not self.receive(target, length):
+            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "上传中断了，请重试。"})
+        try:
+            identifier = benchmarks.add(target, move=True)
+        except (ValueError, OSError) as error:
+            target.unlink(missing_ok=True)
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error).splitlines()[0]})
+        return self.send_json(HTTPStatus.OK, {"id": identifier, "job": self.console.analyze(identifier)})
 
     def media(self, path, query):
         """Files under the workbench's own folders, with Range support so the video player can seek."""

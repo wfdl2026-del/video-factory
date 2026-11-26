@@ -65,6 +65,8 @@ class Options:
     # 违规词：None 用内置规则，否则为 (pattern, reason) 列表
     wording_rules: tuple = None
     edge_voice: str = "zh-CN-YunyangNeural"
+    # 对标拆解：旁白和对标原话的相似度（%）到这条线就退回重写
+    similarity_alert: int = 40
 
     def narration_chars(self):
         """Total narration length the plan asks for, from the target duration (20–30 s gave 85–110)."""

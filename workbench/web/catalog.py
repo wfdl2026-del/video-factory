@@ -9,10 +9,10 @@ from .. import publish, wording
 # Each capability is a job the pipeline hands to a model service. A route picks a primary and a backup service.
 CAPABILITIES = (
     {"id": "see", "name": "看素材画面", "use": "看素材、选镜头、写旁白、清单核对（这些调用要发图片）"},
-    {"id": "video", "name": "看整段视频", "use": "对标拆解（第 3 步开始用）"},
+    {"id": "video", "name": "看整段视频", "use": "对标拆解时连声音一起看完整条视频（没有时逐个镜头看画面）"},
     {"id": "write", "name": "写清单和文案", "use": "拍摄清单、各平台文案和封面标题（只发文字）"},
     {"id": "voice", "name": "配音", "use": "成片旁白"},
-    {"id": "asr", "name": "语音转文字", "use": "对标视频的文案（第 3 步开始用）"},
+    {"id": "asr", "name": "语音转文字", "use": "对标视频的旁白原文（没有时读画面字幕）"},
     {"id": "cover", "name": "封面标题", "use": "目前随文案一起由「写清单和文案」生成"},
 )
 CAPABILITY_IDS = tuple(item["id"] for item in CAPABILITIES)
@@ -95,13 +95,15 @@ MODULES = (
           "default": "\n".join(("手机竖着拍，镜头擦干净，光线够亮。", "每条拍完多停 2 秒再结束，手尽量稳，不用说话。",
                                 "同一个动作只拍一条最清楚的，不同步骤分开拍。"))},
      ]},
-    {"id": "benchmark", "group": "拍摄前", "name": "对标拆解", "icon": "scan-search", "needs": ["video"], "default": False,
-     "desc": "上传对标视频，拆出结构、文案、镜头和节奏，逆推提示词，生成拍摄清单。第 3 步开发。",
+    {"id": "benchmark", "group": "拍摄前", "name": "对标拆解", "icon": "scan-search", "needs": ["see"], "default": True,
+     "desc": "上传对标视频，拆出结构、文案、镜头和节奏，逆推写法，存成模板或直接生成拍摄清单。配了「看整段视频」时连声音一起看。",
      "fields": [
-         {"key": "similarity_alert", "label": "和对标文案相似度提醒线", "type": "int", "min": 10, "max": 90, "default": 40, "unit": "%", "planned": True},
+         {"key": "similarity_alert", "label": "旁白和对标原话相似度提醒线", "type": "int", "min": 10, "max": 90, "default": 40, "unit": "%",
+          "note": "生成的旁白超过这条线会退回重写，成片页显示实际相似度。"},
          {"key": "link_parse", "label": "粘贴平台链接自动下载", "type": "bool", "default": False, "planned": True,
           "note": "平台规则和反爬会变，默认关闭，先用上传文件或录屏。"},
-         {"key": "keep_days", "label": "对标原片保留", "type": "int", "min": 1, "max": 365, "default": 30, "unit": "天", "planned": True},
+         {"key": "keep_days", "label": "对标原片保留", "type": "int", "min": 1, "max": 365, "default": 30, "unit": "天",
+          "note": "到期只删工作台复制的原片，拆解结果和截图保留。"},
      ]},
     {"id": "understand", "group": "生成", "name": "素材理解与选片", "icon": "scan-eye", "needs": ["see"], "default": True, "locked": True,
      "desc": "逐秒看素材，找动作和结果，开场用核心动作，跳过无关素材。一键成片必需，不能关闭。",

@@ -22,7 +22,10 @@ from . import shot_labels
 
 TIMEOUT = 240
 VOICE_NAMES = {"minimax": "minimax", "edge": "edge", "windows": "windows"}
-CAPABILITY_NAMES = {"see": "看素材画面", "write": "写清单和文案", "voice": "配音"}
+CAPABILITY_NAMES = {"see": "看素材画面", "write": "写清单和文案", "voice": "配音", "video": "看整段视频",
+                    "asr": "语音转文字"}
+# Whole files sent inline in one request; bigger files would need the provider's upload API.
+MAX_MEDIA_BYTES = 18 * 1024 * 1024
 
 
 class Unfit(ValueError):
@@ -165,7 +168,25 @@ def ask_anthropic(provider, key, prompt, image):
         raise Unfit("Claude API 没有返回文字") from None
 
 
+def ask_gemini_media(provider, key, prompt, media, mime):
+    """One video or audio file inline with the prompt (Gemini reads picture and sound together)."""
+    data = Path(media).read_bytes()
+    if len(data) > MAX_MEDIA_BYTES:
+        raise ValueError(f"文件 {len(data) // 1024 // 1024} MB，超过一次能直接发送的 18 MB")
+    parts = [{"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}}, {"text": prompt}]
+    base = (provider.get("base") or "https://generativelanguage.googleapis.com").rstrip("/")
+    payload = {"contents": [{"role": "user", "parts": parts}],
+               "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
+    reply = post(f"{base}/v1beta/models/{provider['model']}:generateContent", payload, {"x-goog-api-key": key}, key,
+                 timeout=600)
+    try:
+        return "".join(part.get("text", "") for part in reply["candidates"][0]["content"]["parts"])
+    except (KeyError, IndexError, TypeError):
+        raise Unfit("Gemini 没有返回内容（可能被安全设置拦截）") from None
+
+
 API_ADAPTERS = {"openai": ask_openai, "gemini": ask_gemini, "anthropic": ask_anthropic}
+MEDIA_ADAPTERS = {"gemini": ask_gemini_media}
 
 
 # ---------- router ----------
@@ -192,6 +213,42 @@ class Router:
             started = time.time()
             try:
                 answer = self.call(provider, key, folder, schema, prompt, image)
+            except ValueError as error:
+                reason = str(error).splitlines()[0][:200]
+                errors.append(f"{provider['name']}：{reason}")
+                self.note(capability, provider, False, reason, started, index)
+                continue
+            self.note(capability, provider, True, "", started, index, errors)
+            return answer
+        raise ValueError(f"「{CAPABILITY_NAMES[capability]}」的服务都没成功：" + "；".join(errors))
+
+    def ask_media(self, capability, folder, schema, prompt, media, mime):
+        """A whole video ("video") or audio file ("asr") with the prompt, through that capability's route."""
+        chain = self.routes.get(capability) or []
+        if not chain:
+            why = "；".join(self.skipped.get(capability, []))
+            raise ValueError(f"「{CAPABILITY_NAMES[capability]}」没有可用的服务" + (f"（{why}）" if why else ""))
+        errors = []
+        for index, (provider, key) in enumerate(chain):
+            started = time.time()
+            try:
+                adapter = MEDIA_ADAPTERS.get(provider["kind"])
+                if not adapter:
+                    raise ValueError("这类服务不能直接看整段视频或听音频")
+                if not key:
+                    raise ValueError("没有填 API Key")
+                full = prompt + json_instruction(schema)
+                try:
+                    answer = json.dumps(conform(schema, parse_json(adapter(provider, key, full, media, mime))),
+                                        ensure_ascii=False)
+                except Unfit as error:
+                    self.log(f"· {provider['name']} 的回复不合格式（{error}），让它重写一次…")
+                    text = adapter(provider, key, full + f"\n\n上一次的回复不合格：{error}。请重新输出完整、合格的 JSON。",
+                                   media, mime)
+                    try:
+                        answer = json.dumps(conform(schema, parse_json(text)), ensure_ascii=False)
+                    except Unfit as again:
+                        raise ValueError(f"回复不符合要求的格式：{again}") from None
             except ValueError as error:
                 reason = str(error).splitlines()[0][:200]
                 errors.append(f"{provider['name']}：{reason}")

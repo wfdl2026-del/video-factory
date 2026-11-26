@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from .. import ai, minimax_voice, options, pipeline as p, projects, publish, quick_video, shot_list
+from .. import ai, benchmark, minimax_voice, options, pipeline as p, projects, publish, quick_video, shot_list
 from . import catalog, environment
 
 UPLOADS = p.DATA_HOME / "素材"
@@ -54,6 +54,7 @@ def build_options(settings):
         if shop and module("copy")["use_brand"] else {},
         wording_rules=rules if data["modules"]["wording"]["enabled"] else (),
         edge_voice=edge.get("voice") or options.DEFAULT.edge_voice,
+        similarity_alert=module("benchmark")["similarity_alert"],
     )
 
 
@@ -86,7 +87,8 @@ def build_router(settings, log):
                     continue
             out.append((provider, key))
         return out
-    return ai.Router({capability: chain(capability) for capability in ("see", "write", "voice")}, log, skipped)
+    return ai.Router({capability: chain(capability) for capability in ("see", "write", "voice", "video", "asr")},
+                     log, skipped)
 
 
 def running(settings, job):
@@ -155,6 +157,7 @@ def detail(identifier, record):
     out["assets"] = [{"path": item["path"], "name": item["name"], "seconds": item["seconds"]}
                      for item in record.get("assets", []) if not item.get("quick_cut")]
     out["shortage"] = record.get("quick_shortage")
+    out["template"] = record.get("template")
     out["selection"] = record.get("quick_selection")
     result = quick_video.existing_result(record)
     if result:
@@ -167,7 +170,8 @@ def detail(identifier, record):
         out["result"] = {
             "video": result["video"], "title": result["title"], "duration": result["duration"], "voice": result["voice"],
             "missing": result["missing"], "plan": result.get("plan", []), "checklist": result.get("checklist", []),
-            "selection": result.get("selection"),
+            "selection": result.get("selection"), "similarity": result.get("similarity"),
+            "template": result.get("template", ""),
             "unclear": shot_list.unclear(result.get("checklist") or []), "summary": shot_list.summary(result.get("checklist") or []),
             "publish": result.get("publish"), "publish_error": result.get("publish_error", ""),
             "wording": result.get("wording", []), "services": result.get("services", []), "folder": str(folder),
@@ -220,6 +224,13 @@ def edit(identifier, values):
             if len(topic) > 240:
                 raise ValueError("主题最多 240 字，用一句话说清楚就好。")
             record["quick_topic"] = topic
+        if "template" in values:
+            chosen = str(values["template"] or "")
+            if not chosen:
+                record.pop("template", None)
+            elif chosen != (record.get("template") or {}).get("id"):
+                record["template"] = benchmark.snapshot(benchmark.template(chosen))
+                benchmark.count_use(chosen)
     change(identifier, update)
 
 
@@ -284,7 +295,7 @@ def make_shot_list(settings, identifier, job):
         raise ValueError("先写一句这条视频想讲什么。")
     with running(settings, job) as router:
         job.progress("正在写拍摄清单…", 20)
-        listing = shot_list.make(router, topic)
+        listing = shot_list.make(router, topic, (record or {}).get("template"))
     change(identifier, lambda record: record.__setitem__("shot_list", listing))
     return {"items": len(listing["items"]), "services": router.summary()}
 
@@ -391,7 +402,7 @@ def open_folder(path):
 
 
 def media_roots():
-    return [p.OUTPUT.resolve(), UPLOADS.resolve(), (p.STATE / "thumbs").resolve()]
+    return [p.OUTPUT.resolve(), UPLOADS.resolve(), (p.STATE / "thumbs").resolve(), benchmark.benchmark_root().resolve()]
 
 
 def asset_thumb(path):
