@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -155,6 +157,64 @@ class Routing(unittest.TestCase):
         self.assertIn("只能在 Windows", voice["failures"][0])
 
 
+class JobIsolation(unittest.TestCase):
+    """Review findings on step 2: one job must not clear another's MiniMax key, footage changed during a run
+    is kept, and a routed job with no usable voice stops instead of using an unassigned one."""
+
+    class Job:
+        @staticmethod
+        def log(note):
+            pass
+
+    def test_waiting_job_keeps_its_minimax_key(self):
+        from workbench import minimax_voice
+
+        def router_for(key):
+            return ai.Router({"voice": [({"id": "minimax", "name": "MiniMax", "kind": "minimax"}, key)]})
+
+        seen = {}
+        with unittest.mock.patch.object(studio, "build_options", return_value=options.DEFAULT), \
+                unittest.mock.patch.object(studio, "build_router", side_effect=[router_for("key-one"), router_for("key-two")]):
+            first, second = studio.running(None, self.Job), studio.running(None, self.Job)
+            first.__enter__()
+
+            def later():
+                with second:
+                    seen["second"] = minimax_voice.KEY_OVERRIDE
+
+            waiting = threading.Thread(target=later)
+            waiting.start()
+            waiting.join(0.3)
+            seen["first"] = minimax_voice.KEY_OVERRIDE  # the second job is still waiting for the lock
+            first.__exit__(None, None, None)
+            waiting.join(5)
+        self.assertEqual(seen, {"first": "key-one", "second": "key-two"})
+        self.assertIsNone(minimax_voice.KEY_OVERRIDE)
+
+    def test_footage_changed_during_generation_is_kept(self):
+        identifier = studio.create("素材改动")
+        studio.change(identifier, lambda record: record.__setitem__("assets", [{"path": "/old.mp4", "name": "old.mp4"}]))
+        snapshot = deepcopy(studio.library().entries[identifier])
+        # While the job runs the person removes old.mp4 and adds new.mp4.
+        studio.change(identifier, lambda record: record.__setitem__("assets", [{"path": "/new.mp4", "name": "new.mp4"}]))
+        snapshot["assets"].append({"path": "/cut-1.mp4", "name": "cut-1.mp4", "quick_cut": True})
+        snapshot["rows"] = [{"line": "一句", "asset": "/cut-1.mp4"}]
+        router = unittest.mock.Mock(summary=lambda: [])
+        studio.finish(identifier, snapshot, {"video": str(Path(HOME) / "none" / "成片.mp4"), "duration": 1}, router)
+        saved = studio.library().entries[identifier]
+        self.assertEqual([item["path"] for item in saved["assets"]], ["/new.mp4", "/cut-1.mp4"])
+        self.assertEqual(saved["rows"], snapshot["rows"])
+
+    def test_routed_job_without_voice_service_stops(self):
+        called = []
+        with unittest.mock.patch.object(p, "prepare", side_effect=lambda *a, **k: called.append(1)):
+            with ai.installed(ai.Router({"voice": []})):
+                with self.assertRaisesRegex(ValueError, "配音没有可用的服务"):
+                    quick_video.prepare_voiced({"voice_provider": "minimax"}, print, None, (20, 30))
+            quick_video.prepare_voiced({}, print, None, (20, 30))   # the Tk workbench (no router) is unchanged
+        self.assertEqual(called, [1])
+
+
 class SettingsReachPipeline(unittest.TestCase):
     def setUp(self):
         folder = Path(tempfile.mkdtemp(dir=HOME))
@@ -241,7 +301,9 @@ class ProjectApi(unittest.TestCase):
         status, part, headers = self.call("GET", media, headers={"Range": "bytes=10-19"})
         self.assertEqual((status, len(part)), (206, 10))
         self.assertEqual(part, self.clip.read_bytes()[10:20])
-        self.assertEqual(self.call("GET", f"/media?path={Path(__file__).resolve()}&t={self.console.token}")[0], 404)
+        # Encoded like the page encodes it: a checkout path with spaces must reach the server and still be refused.
+        outside = quote(str(Path(__file__).resolve()))
+        self.assertEqual(self.call("GET", f"/media?path={outside}&t={self.console.token}")[0], 404)
         self.assertEqual(self.call("GET", media.replace(self.console.token, "wrong"))[0], 403)
         status, body, _ = self.call("GET", "/api/projects")
         self.assertIn(identifier, [row["id"] for row in json.loads(body)["projects"]])

@@ -86,17 +86,21 @@ def running(settings, job):
 
     class Context:
         def __enter__(self):
-            minimax_voice.KEY_OVERRIDE = minimax_key or None
+            # The options lock serialises jobs, so the key is set only once this job holds it and cleared
+            # before it lets go: a job waiting for the lock cannot have its key cleared by the one ahead.
             self.options = options.applied(build_options(settings))
             self.options.__enter__()
+            minimax_voice.KEY_OVERRIDE = minimax_key or None
             self.routed = ai.installed(router)
             self.routed.__enter__()
             return router
 
         def __exit__(self, *exc):
-            minimax_voice.KEY_OVERRIDE = None
-            self.routed.__exit__(*exc)
-            self.options.__exit__(*exc)
+            try:
+                self.routed.__exit__(*exc)
+            finally:
+                minimax_voice.KEY_OVERRIDE = None
+                self.options.__exit__(*exc)
     return Context()
 
 
@@ -319,7 +323,12 @@ def finish(identifier, project, result, router):
         pass
 
     def update(record):
-        record.update({key: project[key] for key in ("assets", "rows", "title", "voice_provider") if key in project})
+        # Footage added or removed while the job ran stays as the person left it; only the cuts this run made
+        # replace the earlier run's cuts.
+        footage = [item for item in record["assets"] if not item.get("quick_cut")]
+        cuts = [item for item in project["assets"] if item.get("quick_cut")]
+        record["assets"] = footage + cuts
+        record.update({key: project[key] for key in ("rows", "title", "voice_provider") if key in project})
         record.update(quick_result=result, quick_delivery={}, web_exported="")
     change(identifier, update)
     return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
