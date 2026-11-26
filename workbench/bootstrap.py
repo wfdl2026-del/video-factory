@@ -18,6 +18,7 @@ def dependencies_available(folder):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--web", action="store_true", help="打开网页控制台，而不是原来的窗口")
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info < (3, 11):
         print("视频工作台需要 Windows 和 Python 3.11 或以上版本。")
@@ -56,6 +57,9 @@ def main():
 
     executable = Path(sys.executable)
     windowed = executable.with_name("pythonw.exe")
+    if args.web:
+        # The console runs in this window so closing the window stops the server.
+        return subprocess.run([str(executable), "-X", "utf8", "-m", "workbench.web"], cwd=p.ROOT).returncode
     subprocess.Popen([str(windowed if windowed.is_file() else executable), "-X", "utf8", "-m", "workbench"], cwd=p.ROOT)
     return 0
 

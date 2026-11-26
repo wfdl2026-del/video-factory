@@ -1,0 +1,183 @@
+"""What the console can configure: capabilities, provider kinds and presets, feature modules and platform presets.
+
+Everything here is a default or a description. The values people change live in settings.py; nothing in the
+pipeline should hard-code a number that also appears here once step 2 wires the pipeline to these settings.
+"""
+
+from .. import publish, wording
+
+# Each capability is a job the pipeline hands to a model service. A route picks a primary and a backup service.
+CAPABILITIES = (
+    {"id": "see", "name": "看素材画面", "use": "选片、清单核对"},
+    {"id": "video", "name": "看整段视频", "use": "对标拆解"},
+    {"id": "write", "name": "写清单和文案", "use": "拍摄清单、旁白、各平台文案"},
+    {"id": "voice", "name": "配音", "use": "成片旁白"},
+    {"id": "asr", "name": "语音转文字", "use": "对标视频的文案"},
+    {"id": "cover", "name": "封面标题", "use": "封面上的 4 到 12 字标题"},
+)
+CAPABILITY_IDS = tuple(item["id"] for item in CAPABILITIES)
+# A route for "cover" may use any service that can write.
+ROUTE_NEEDS = {"cover": "write"}
+
+# How the console talks to a service. "caps" is what the kind can do at most; a service's own caps narrow it.
+KINDS = {
+    "codex_cli": {"name": "Codex", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
+    "claude_cli": {"name": "Claude Code", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
+    "openai": {"name": "OpenAI 兼容接口", "label": "API", "caps": ("see", "write", "cover"), "key": True},
+    "gemini": {"name": "Google Gemini", "label": "API", "caps": ("see", "video", "write", "asr", "cover"), "key": True},
+    "anthropic": {"name": "Claude API", "label": "API", "caps": ("see", "write", "cover"), "key": True},
+    "minimax": {"name": "MiniMax 配音", "label": "API", "caps": ("voice",), "key": True},
+    "edge": {"name": "Edge 在线语音", "label": "免费", "caps": ("voice",), "key": False},
+    "windows": {"name": "Windows 语音", "label": "本机", "caps": ("voice",), "key": False},
+}
+
+# Presets fill in the address and recognise a pasted key. "key" is a regular expression for keys only this
+# service issues; plain "sk-" keys are shared by several services and are told apart by trying them.
+PRESETS = (
+    {"id": "deepseek", "name": "DeepSeek", "kind": "openai", "base": "https://api.deepseek.com/v1",
+     "hint": r"deepseek", "color": "#4d6bfe", "abbr": "DS"},
+    {"id": "qwen", "name": "通义千问", "kind": "openai", "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+     "hint": r"dashscope|aliyuncs|qwen|通义", "color": "#615ced", "abbr": "QW"},
+    {"id": "kimi", "name": "Kimi", "kind": "openai", "base": "https://api.moonshot.cn/v1",
+     "hint": r"moonshot|kimi", "color": "#111827", "abbr": "K"},
+    {"id": "zhipu", "name": "智谱 GLM", "kind": "openai", "base": "https://open.bigmodel.cn/api/paas/v4",
+     "hint": r"bigmodel|zhipu|智谱", "key": r"[0-9a-f]{32}\.[A-Za-z0-9]{16}", "color": "#2b5cff", "abbr": "GL"},
+    {"id": "doubao", "name": "豆包（火山方舟）", "kind": "openai", "base": "https://ark.cn-beijing.volces.com/api/v3",
+     "hint": r"volces|doubao|豆包|火山方舟", "key": r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+     "color": "#7c3aed", "abbr": "DB"},
+    {"id": "siliconflow", "name": "硅基流动", "kind": "openai", "base": "https://api.siliconflow.cn/v1",
+     "hint": r"siliconflow|硅基", "key": r"sk-[a-z]{48}", "color": "#8b5cf6", "abbr": "SF"},
+    {"id": "openai", "name": "OpenAI", "kind": "openai", "base": "https://api.openai.com/v1",
+     "hint": r"api\.openai\.com", "key": r"sk-(proj|svcacct|admin)-[\w-]{20,}", "color": "#0f766e", "abbr": "OA"},
+    {"id": "openrouter", "name": "OpenRouter", "kind": "openai", "base": "https://openrouter.ai/api/v1",
+     "hint": r"openrouter", "key": r"sk-or-[\w-]{20,}", "color": "#334155", "abbr": "OR"},
+    {"id": "gemini", "name": "Google Gemini", "kind": "gemini", "base": "https://generativelanguage.googleapis.com",
+     "hint": r"googleapis|gemini", "key": r"AIza[0-9A-Za-z_-]{35}", "color": "#2563eb", "abbr": "G"},
+    {"id": "anthropic", "name": "Claude API", "kind": "anthropic", "base": "https://api.anthropic.com",
+     "hint": r"anthropic", "key": r"sk-ant-[\w-]{20,}", "color": "#c2410c", "abbr": "CL"},
+    {"id": "minimax", "name": "MiniMax 配音", "kind": "minimax", "base": "https://api.minimax.cn",
+     "hint": r"minimax", "key": r"eyJ[\w-]+\.[\w-]+\.[\w-]+", "color": "#db2777", "abbr": "MM"},
+    {"id": "custom", "name": "其他兼容接口", "kind": "openai", "base": "", "hint": "", "color": "#475569", "abbr": "API"},
+)
+PRESET_BY_ID = {item["id"]: item for item in PRESETS}
+# Plain "sk-" keys: which presets to try, in order, when nothing else in the paste names the service.
+SHARED_KEY_PRESETS = ("deepseek", "qwen", "kimi", "siliconflow", "openai")
+
+BUILTIN_PROVIDERS = (
+    {"id": "codex", "name": "Codex", "kind": "codex_cli", "enabled": True, "caps": ["see", "write", "cover"],
+     "note": "用这台电脑上登录的 Codex CLI，不需要密钥"},
+    {"id": "claude", "name": "Claude Code", "kind": "claude_cli", "enabled": False, "caps": ["see", "write", "cover"],
+     "note": "用这台电脑上登录的 Claude Code，不需要密钥"},
+    {"id": "minimax", "name": "MiniMax 配音", "kind": "minimax", "enabled": True, "caps": ["voice"],
+     "base": "https://api.minimax.cn", "models": ["speech-2.8-hd"], "model": "speech-2.8-hd",
+     "voice": "Chinese (Mandarin)_Reliable_Executive", "note": "沉稳高管音色，需要 API Key"},
+    {"id": "edge", "name": "Edge 在线语音", "kind": "edge", "enabled": True, "caps": ["voice"],
+     "voice": "zh-CN-YunyangNeural", "note": "免费，需要联网"},
+    {"id": "windows", "name": "Windows 语音", "kind": "windows", "enabled": True, "caps": ["voice"],
+     "note": "不联网也能用，只在 Windows 上可用"},
+)
+DEFAULT_ROUTES = {"see": ["codex", "claude"], "video": ["", ""], "write": ["codex", "claude"],
+                  "voice": ["minimax", "edge"], "asr": ["", ""], "cover": ["codex", "claude"]}
+
+# Field types the module drawer can render: bool, int, number, text, textarea, select, path, link.
+# "planned" marks a setting the pipeline does not read yet; the console shows it disabled with a note.
+MODULE_GROUPS = ("拍摄前", "生成", "发布", "交付", "专业")
+MODULES = (
+    {"id": "shot_list", "group": "拍摄前", "name": "拍摄清单", "icon": "list-checks", "needs": ["write"], "default": True,
+     "desc": "按主题列出要拍的画面，每条写拍什么、景别、至少几秒、怎么拍。",
+     "fields": [
+         {"key": "min_items", "label": "最少条数", "type": "int", "min": 3, "max": 10, "default": 5},
+         {"key": "max_items", "label": "最多条数", "type": "int", "min": 3, "max": 12, "default": 7},
+         {"key": "min_seconds", "label": "每条最少秒数", "type": "int", "min": 1, "max": 20, "default": 3, "unit": "秒"},
+         {"key": "max_seconds", "label": "每条最多秒数", "type": "int", "min": 2, "max": 30, "default": 8, "unit": "秒"},
+         {"key": "require_result", "label": "必须有结果画面", "type": "bool", "default": True},
+         {"key": "tips", "label": "拍摄要求（每行一条，复制清单时附在后面）", "type": "textarea",
+          "default": "\n".join(("手机竖着拍，镜头擦干净，光线够亮。", "每条拍完多停 2 秒再结束，手尽量稳，不用说话。",
+                                "同一个动作只拍一条最清楚的，不同步骤分开拍。"))},
+     ]},
+    {"id": "benchmark", "group": "拍摄前", "name": "对标拆解", "icon": "scan-search", "needs": ["video"], "default": False,
+     "desc": "上传对标视频，拆出结构、文案、镜头和节奏，逆推提示词，生成拍摄清单。第 3 步开发。",
+     "fields": [
+         {"key": "similarity_alert", "label": "和对标文案相似度提醒线", "type": "int", "min": 10, "max": 90, "default": 40, "unit": "%", "planned": True},
+         {"key": "link_parse", "label": "粘贴平台链接自动下载", "type": "bool", "default": False, "planned": True,
+          "note": "平台规则和反爬会变，默认关闭，先用上传文件或录屏。"},
+         {"key": "keep_days", "label": "对标原片保留", "type": "int", "min": 1, "max": 365, "default": 30, "unit": "天", "planned": True},
+     ]},
+    {"id": "understand", "group": "生成", "name": "素材理解与选片", "icon": "scan-eye", "needs": ["see"], "default": True, "locked": True,
+     "desc": "逐秒看素材，找动作和结果，开场用核心动作，跳过无关素材。一键成片必需，不能关闭。",
+     "fields": [
+         {"key": "max_samples", "label": "每段素材最多抽帧", "type": "int", "min": 6, "max": 48, "default": 24, "unit": "帧"},
+         {"key": "max_shot_seconds", "label": "单个镜头最长", "type": "number", "min": 2, "max": 15, "default": 6, "unit": "秒"},
+         {"key": "opening_lead_ms", "label": "开场提前量", "type": "int", "min": 0, "max": 2000, "default": 300, "unit": "毫秒"},
+         {"key": "target_seconds", "label": "成片目标最短", "type": "int", "min": 8, "max": 60, "default": 20, "unit": "秒"},
+         {"key": "max_seconds", "label": "成片最长", "type": "int", "min": 10, "max": 120, "default": 30, "unit": "秒"},
+     ]},
+    {"id": "coverage", "group": "生成", "name": "清单核对", "icon": "clipboard-check", "needs": ["see"], "default": True,
+     "desc": "按拍到、不够清楚、没拍到三档核对拍摄清单，列出补拍。",
+     "fields": [{"key": "unclear_in_reshoot", "label": "不够清楚的条目也进补拍清单", "type": "bool", "default": True}]},
+    {"id": "voice", "group": "生成", "name": "配音", "icon": "audio-lines", "needs": ["voice"], "default": True, "locked": True,
+     "desc": "按句合成旁白，没改的句子沿用。用哪家服务在「模型与服务」里选。",
+     "fields": [{"key": "speed", "label": "语速", "type": "number", "min": 0.5, "max": 2, "default": 1.0, "planned": True}]},
+    {"id": "subtitle", "group": "生成", "name": "字幕", "icon": "captions", "needs": [], "default": True,
+     "desc": "把字幕烧进视频，位置按发布平台的安全区放。",
+     "fields": [
+         {"key": "font", "label": "字体", "type": "text", "default": "Microsoft YaHei"},
+         {"key": "size", "label": "字号（1080×1920 画布）", "type": "int", "min": 36, "max": 120, "default": publish.CAPTION_SIZE},
+         {"key": "outline", "label": "描边粗细", "type": "int", "min": 0, "max": 10, "default": 4, "unit": "像素"},
+     ]},
+    {"id": "bgm", "group": "生成", "name": "背景音乐", "icon": "music", "needs": [], "default": False,
+     "desc": "从曲库配乐，旁白处压低音量。规划中。",
+     "fields": [{"key": "folder", "label": "曲库文件夹", "type": "path", "default": "", "planned": True},
+                {"key": "duck", "label": "旁白时音乐音量", "type": "int", "min": 0, "max": 100, "default": 20, "unit": "%", "planned": True}]},
+    {"id": "cover", "group": "发布", "name": "封面", "icon": "image", "needs": ["cover"], "default": True,
+     "desc": "挑封面画面，写封面标题，按平台出 9:16 和 3:4。",
+     "fields": [{"key": "min_chars", "label": "标题最少字数", "type": "int", "min": 2, "max": 20, "default": 4},
+                {"key": "max_chars", "label": "标题最多字数", "type": "int", "min": 4, "max": 30, "default": 12}]},
+    {"id": "copy", "group": "发布", "name": "多平台文案", "icon": "message-square-text", "needs": ["write"], "default": True,
+     "desc": "按平台写标题、正文和话题，用门店自己的口吻，没拍到的不写。",
+     "fields": [{"key": "use_brand", "label": "带入「品牌与门店」资料", "type": "bool", "default": True, "planned": True}]},
+    {"id": "wording", "group": "发布", "name": "违规词检查", "icon": "shield-alert", "needs": [], "default": True,
+     "desc": "旁白、封面和文案对照违规词库提醒。规则在「违规词库」里改。",
+     "fields": [{"key": "mode", "label": "发现疑似违规时", "type": "select", "default": "warn",
+                 "options": [["warn", "导出前提醒，不拦截"], ["block", "不改不让导出"]]}]},
+    {"id": "export", "group": "交付", "name": "本地导出", "icon": "folder-down", "needs": [], "default": True, "locked": True,
+     "desc": "导出 MP4、两张封面和发布文案到文件夹。",
+     "fields": [{"key": "folder", "label": "默认导出位置", "type": "path", "default": ""},
+                {"key": "pattern", "label": "文件夹命名", "type": "text", "default": "{标题}-发布包"}]},
+    {"id": "feishu", "group": "交付", "name": "飞书交付", "icon": "send", "needs": [], "default": True,
+     "desc": "用本机已登录的飞书命令行工具，把成片上传到飞书云空间文件夹。",
+     "fields": [
+         {"key": "folder", "label": "目标文件夹链接", "type": "link", "default": "", "placeholder": "https://xxx.feishu.cn/drive/folder/…"},
+         {"key": "bitable", "label": "回写多维表格", "type": "bool", "default": False, "planned": True},
+         {"key": "notify_chat", "label": "交付后通知群", "type": "text", "default": "", "planned": True},
+     ]},
+    {"id": "gdrive", "group": "交付", "name": "Google Drive", "icon": "cloud-upload", "needs": [], "default": False,
+     "desc": "上传到 Google Drive 文件夹。规划中。",
+     "fields": [{"key": "folder", "label": "目标文件夹链接", "type": "link", "default": "", "planned": True}]},
+    {"id": "jianying", "group": "专业", "name": "剪映草稿", "icon": "scissors", "needs": [], "default": True,
+     "desc": "生成可编辑的剪映三轨草稿，给剪辑师精修。在原工作台的高级制作里用。",
+     "fields": [{"key": "draft_root", "label": "剪映草稿目录", "type": "path", "default": ""}]},
+    {"id": "batch", "group": "专业", "name": "批量交付", "icon": "layers", "needs": [], "default": True,
+     "desc": "多条视频排队导出和交付。在原工作台里用。", "fields": []},
+    {"id": "factcheck", "group": "专业", "name": "文案池与依据核对", "icon": "book-check", "needs": ["write"], "default": True,
+     "desc": "按业务资料逐句核对文案依据。在原工作台里用。", "fields": []},
+)
+MODULE_BY_ID = {item["id"]: item for item in MODULES}
+
+SAFE = {"top": publish.SAFE_TOP, "side": publish.SAFE_SIDE, "bottom": publish.CAPTION_BOTTOM}
+# Limits follow what the copywriter prompt already asks for (publish.PLATFORM_STYLE).
+DEFAULT_PLATFORMS = (
+    {"name": "抖音", "enabled": True, "cover": "9:16", "title_max": 30, "tags_max": 5, "body": False, **SAFE},
+    {"name": "快手", "enabled": True, "cover": "9:16", "title_max": 30, "tags_max": 5, "body": False, **SAFE},
+    {"name": "视频号", "enabled": True, "cover": "3:4", "title_max": 30, "tags_max": 4, "body": False, **SAFE},
+    {"name": "小红书", "enabled": True, "cover": "3:4", "title_max": 20, "tags_max": 8, "body": True, **SAFE},
+    {"name": "B站", "enabled": True, "cover": "9:16", "title_max": 40, "tags_max": 8, "body": True, **SAFE},
+)
+for platform in DEFAULT_PLATFORMS:
+    platform["tone"] = publish.PLATFORM_STYLE.get(platform["name"], "")
+
+BUILTIN_RULES = tuple({"id": f"builtin-{index}", "pattern": pattern, "reason": reason, "enabled": True, "builtin": True}
+                      for index, (pattern, reason) in enumerate(wording.RULES))
+
+INDUSTRIES = ("美发 / 理发", "美甲 / 美睫", "餐饮", "茶饮 / 咖啡", "服装 / 裁缝", "家电 / 维修", "汽车服务", "教育培训", "其他")
+VOICES = (("owner", "门店老板第一人称"), ("staff", "店员第一人称"), ("third", "第三人称介绍"))

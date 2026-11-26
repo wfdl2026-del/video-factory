@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="wb-token" content="__TOKEN__">
+<title>视频工作台</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="rail" id="rail" aria-label="主导航"></nav>
+  <div style="min-width:0">
+    <header class="top">
+      <label class="search"><i data-lucide="search"></i><input id="q" placeholder="搜索设置，例如：DeepSeek、字幕、飞书"><span class="kbd">/</span></label>
+      <div class="right">
+        <button class="btn" data-act="legacy" title="原来的工作台窗口"><i data-lucide="app-window"></i>打开原工作台</button>
+        <span class="avatar" title="管理员">管</span>
+      </div>
+    </header>
+    <main><div class="page" id="view"><p class="muted">正在读取设置…</p></div></main>
+  </div>
+</div>
+<script src="/vendor/lucide.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
