@@ -172,8 +172,9 @@ API_ADAPTERS = {"openai": ask_openai, "gemini": ask_gemini, "anthropic": ask_ant
 class Router:
     """Installed as shot_labels.ROUTER for one job. providers: capability -> [(provider dict, key)] in route order."""
 
-    def __init__(self, routes, log=None):
+    def __init__(self, routes, log=None, skipped=None):
         self.routes = routes
+        self.skipped = skipped or {}   # capability -> why assigned services were left out ("Claude Code 已停用")
         self.log = log or (lambda line: None)
         self.record = []
         self.lock = threading.Lock()
@@ -183,7 +184,9 @@ class Router:
         capability = "see" if image else "write"
         chain = self.routes.get(capability) or []
         if not chain:
-            raise ValueError(f"「{CAPABILITY_NAMES[capability]}」没有可用的服务，请到「模型与服务」里选一个。")
+            why = "；".join(self.skipped.get(capability, []))
+            raise ValueError(f"「{CAPABILITY_NAMES[capability]}」没有可用的服务" + (f"（{why}）" if why else "")
+                             + "，请到「模型与服务」里启用或另选一个。")
         errors = []
         for index, (provider, key) in enumerate(chain):
             started = time.time()

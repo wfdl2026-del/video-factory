@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from . import options, pipeline as p, segments, shot_labels
 
 
-VERSION = 2
+VERSION = 3
 MAX_SAMPLES = 24
 MIN_STEP_MS = 700
 COLUMNS = 6
@@ -59,7 +59,7 @@ SEGMENT_PROMPT = """图片是同一段实拍视频按时间顺序的抽帧，从
 - subject 写画面主体，例如“搅拌杯”“手持电钻”。
 - description 用一句中文写确实可见的主体、动作和变化，不推断品牌、型号、参数和看不到的结果。
 - key 填这个片段里动作或结果最清楚、最能让观众一眼看懂的那一格的秒数，必须是 from 到 to 之间某一格的标注值。
-动作中途主体、景别或阶段明显变化时就切开；同一动作只是继续进行时不要切碎。"""
+动作、主体或阶段明显变化时就切开；同一动作只是继续进行时不要切碎，只是景别、机位或镜头远近变了也不要切开。"""
 
 
 def cache_folder():
@@ -166,7 +166,13 @@ def normalize(raw, times, step, start, end):
             begin = found[-1]["end_ms"]
         if finish - begin < 300:
             continue
-        found.append({"phase": item["phase"], "action": " ".join(item["action"].split())[:12],
+        action = " ".join(item["action"].split())[:12]
+        if found and found[-1]["end_ms"] == begin and (found[-1]["phase"], found[-1]["action"]) == (item["phase"], action):
+            # The same action carrying on (often split where the framing changed) is one segment, not two
+            # shots that would read as a repeat. Its best moment stays the first one the model named.
+            found[-1]["end_ms"] = finish
+            continue
+        found.append({"phase": item["phase"], "action": action,
                       "subject": " ".join(item["subject"].split())[:16],
                       "description": " ".join(item["description"].split())[:120],
                       "start_ms": begin, "end_ms": finish, "key_ms": min(max(key, begin), finish)})

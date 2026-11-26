@@ -92,6 +92,16 @@ function stepPlan() {
 }
 function routeName(cap) { const r = ST.routes[cap] || []; const pr = r.map(byId).filter(usable); return pr.length ? pr.map(p => p.name).join(" → ") : "未设置"; }
 
+/* the footage was too thin for a complete short: what to film next, as a list */
+function shortageCard() {
+  const sh = SV.data.shortage; if (!sh) return "";
+  const [head, rest = ""] = sh.note.split("建议补拍：");
+  const items = rest.replace(/。$/, "").split(/[；;]|(?=\d+\s*[)）])/).map(t => t.trim().replace(/^\d+\s*[.、)）]\s*/, "")).filter(Boolean);
+  return `<div class="card" style="border-color:var(--warn)"><div class="bd stack"><b class="row">${I("camera")}素材还不够做成一条完整的短片</b><p class="small">${esc(head)}</p>
+    ${items.length ? `<p class="small"><b>建议补拍</b></p>${items.map((t, i) => `<p class="small">${i + 1}. ${esc(t)}</p>`).join("")}` : ""}
+    <p class="small muted">补拍后放进来，再点「生成视频」。</p></div></div>`;
+}
+
 /* step 2 */
 function stepFootage() {
   const d = SV.data, total = d.assets.reduce((a, c) => a + c.seconds, 0);
@@ -100,6 +110,7 @@ function stepFootage() {
     <label class="drop" id="sv-drop" for="sv-files"><span class="ico acc">${I("upload")}</span><b>把拍好的视频拖到这里</b><span class="small muted">或点这里选择，可以多选。会复制一份到工作台的素材文件夹。</span><input id="sv-files" type="file" accept="video/*" multiple hidden></label>
     <div class="row"><button class="btn sm" data-sv-pick>${I("folder-open")}从电脑里选（不复制，直接用原文件）</button></div>
     ${up}
+    ${shortageCard()}
     ${d.assets.length ? `<div class="card"><div class="hd"><h2>已放入 ${d.assets.length} 段</h2><span class="small muted">共 ${Math.round(total)} 秒</span></div><div class="bd"><div class="clips">${d.assets.map(a => `<div class="clip"><div class="th"><img src="${esc(a.thumb)}" alt="" loading="lazy"></div><div class="mt"><span title="${esc(a.path)}">${esc(a.name)}</span><span class="mono muted">${a.seconds.toFixed(1)}s</span></div><button class="x" data-sv-rm="${esc(a.path)}" aria-label="移除">${I("x")}</button></div>`).join("")}</div></div></div>` : ""}
   </div>
   <div class="card"><div class="hd"><h2>生成</h2></div><div class="bd stack">
@@ -130,7 +141,7 @@ function uploadFiles(files) {
 /* step 3 */
 function stepResult() {
   const d = SV.data, r = d.result;
-  if (!r) return `<div class="card"><div class="bd"><p class="muted">还没生成。先在「放素材」里点「生成视频」。</p></div></div>`;
+  if (!r) return shortageCard() || `<div class="card"><div class="bd"><p class="muted">还没生成。先在「放素材」里点「生成视频」。</p></div></div>`;
   const cand = Object.fromEntries(r.candidates.map(c => [c.id, c]));
   const dirty = SV.beats.length !== r.plan.length || SV.beats.some((b, i) => b.line !== b.o || b.shot !== b.os || (r.plan[i] && r.plan[i].shot !== b.shot));
   const cov = r.checklist.map(i => { const k = i.status === "拍到" ? "ok" : i.status === "没拍到" ? "bad" : "warn";

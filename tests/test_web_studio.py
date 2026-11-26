@@ -205,6 +205,14 @@ class JobIsolation(unittest.TestCase):
         self.assertEqual([item["path"] for item in saved["assets"]], ["/new.mp4", "/cut-1.mp4"])
         self.assertEqual(saved["rows"], snapshot["rows"])
 
+    def test_disabled_service_is_named_when_nothing_is_left(self):
+        folder = Path(tempfile.mkdtemp(dir=HOME))
+        settings = Settings(folder / "console.json", FileStore(folder / "keys.json"))
+        settings.set_routes({"see": ["claude", ""]})   # Claude Code is off by default
+        router = studio.build_router(settings, lambda line: None)
+        with self.assertRaisesRegex(ValueError, "看素材画面.*Claude Code 已停用"):
+            router.ask(folder, {"type": "object"}, "看图", image=folder / "x.jpg")
+
     def test_routed_job_without_voice_service_stops(self):
         called = []
         with unittest.mock.patch.object(p, "prepare", side_effect=lambda *a, **k: called.append(1)):

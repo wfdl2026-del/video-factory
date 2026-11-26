@@ -58,12 +58,22 @@ def build_options(settings):
 
 
 def build_router(settings, log):
+    skipped = {}
+
+    def skip(capability, reason):
+        skipped.setdefault(capability, []).append(reason)
+        log(f"· {reason}，这次跳过")
+
     def chain(capability):
         out = []
+        everything = {item["id"]: item for item in settings.raw()["providers"]}
+        for provider_id in settings.raw()["routes"].get(capability, []):
+            if provider_id in everything and not everything[provider_id].get("enabled"):
+                skip(capability, f"{everything[provider_id]['name']} 已停用")
         for provider in settings.route(capability):
             component = environment.FOR_PROVIDER.get(provider["kind"])
             if component and environment.check(environment.BY_ID[component])[0] == "missing":
-                log(f"· {provider['name']} 缺少{environment.BY_ID[component]['name']}，这次跳过")
+                skip(capability, f"{provider['name']} 缺少{environment.BY_ID[component]['name']}")
                 continue
             key = ""
             if catalog.KINDS[provider["kind"]]["key"]:
@@ -72,11 +82,11 @@ def build_router(settings, log):
                 except ValueError:
                     key = ""
                 if not key:
-                    log(f"· {provider['name']} 没有 API Key，这次跳过")
+                    skip(capability, f"{provider['name']} 没有 API Key")
                     continue
             out.append((provider, key))
         return out
-    return ai.Router({capability: chain(capability) for capability in ("see", "write", "voice")}, log)
+    return ai.Router({capability: chain(capability) for capability in ("see", "write", "voice")}, log, skipped)
 
 
 def running(settings, job):
@@ -144,6 +154,7 @@ def detail(identifier, record):
     out["list_applies"] = shot_list.applies(record.get("shot_list"), record.get("quick_topic", ""))
     out["assets"] = [{"path": item["path"], "name": item["name"], "seconds": item["seconds"]}
                      for item in record.get("assets", []) if not item.get("quick_cut")]
+    out["shortage"] = record.get("quick_shortage")
     result = quick_video.existing_result(record)
     if result:
         folder = Path(result["video"]).parent
@@ -292,7 +303,12 @@ def generate(settings, identifier, job):
         def progress(note):
             done = next((index for index, word in enumerate(steps) if word in note), None)
             job.progress(note, 5 + (done or 0) * 9)
-        result, _ = quick_video.make(project, topic, progress)
+        try:
+            result, _ = quick_video.make(project, topic, progress)
+        except quick_video.Shortage as error:
+            # Kept on the project so the footage step shows what to film next, not only the job bar.
+            change(identifier, lambda record: record.__setitem__("quick_shortage", {"note": str(error), "at": time.time()}))
+            raise ValueError("素材还不够做成一条完整的短片，要补拍的画面已列在「放素材」里。") from error
     return finish(identifier, project, result, router)
 
 
@@ -330,6 +346,7 @@ def finish(identifier, project, result, router):
         record["assets"] = footage + cuts
         record.update({key: project[key] for key in ("rows", "title", "voice_provider") if key in project})
         record.update(quick_result=result, quick_delivery={}, web_exported="")
+        record.pop("quick_shortage", None)
     change(identifier, update)
     return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
 
