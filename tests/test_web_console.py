@@ -109,6 +109,12 @@ class PasteDetection(unittest.TestCase):
         found = providers.detect("https://llm.example.com/v1 my-secret-key-1234567890")
         self.assertEqual(found["presets"], ["custom"])
         self.assertEqual(found["base"], "https://llm.example.com/v1")
+        self.assertEqual(found["key"], "my-secret-key-1234567890")
+        found = providers.detect("http://127.0.0.1:9601/v1 sk-bridge-0123456789abcdefghij")
+        self.assertEqual(found["key"], "sk-bridge-0123456789abcdefghij")
+        self.assertEqual((found["presets"], found["choose"]), (["custom"], False))
+        found = providers.detect("API_BASE=https://llm.example.com/v1\nAPI_KEY=Abc123def456ghi789jkl")
+        self.assertEqual((found["base"], found["key"]), ("https://llm.example.com/v1", "Abc123def456ghi789jkl"))
 
     def test_capability_guesses(self):
         self.assertEqual(providers.guess_caps("openai", "deepseek-chat"), ["write", "cover"])

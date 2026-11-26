@@ -138,7 +138,10 @@ PAGES.models = () => {
   <p class="small muted">说明：这一版先保存配置。生成视频接入这里的选择是第 2 步，在那之前原工作台仍按原来的方式调用 Codex 和配音。</p>`;
 };
 AFTER.models = () => {
-  $$("[data-route]").forEach(el => el.onchange = () => { const cap = el.dataset.route, pair = [...(ST.routes[cap] || ["", ""])]; pair[+el.dataset.slot] = el.value;
+  $$("[data-route]").forEach(el => el.onchange = () => { const cap = el.dataset.route, slot = +el.dataset.slot, pair = [...(ST.routes[cap] || ["", ""])];
+    // Picking the other slot's service swaps the two instead of being refused.
+    if (el.value && pair[1 - slot] === el.value) pair[1 - slot] = pair[slot];
+    pair[slot] = el.value;
     act(() => api("PUT", "routes", { routes: { [cap]: pair } }), "已保存"); });
 };
 

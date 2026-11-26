@@ -16,7 +16,7 @@ from . import catalog, environment
 
 TIMEOUT = 15
 KEY = re.compile(
-    r"AIza[0-9A-Za-z_-]{35}|sk-ant-[\w-]{20,}|sk-or-[\w-]{20,}|sk-(?:proj|svcacct|admin)-[\w-]{20,}|sk-[A-Za-z0-9]{20,}"
+    r"AIza[0-9A-Za-z_-]{35}|sk-ant-[\w-]{20,}|sk-or-[\w-]{20,}|sk-(?:proj|svcacct|admin)-[\w-]{20,}|sk-[A-Za-z0-9][\w-]{19,}"
     r"|eyJ[\w-]+\.[\w-]+\.[\w-]+|[0-9a-f]{32}\.[A-Za-z0-9]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 URL = re.compile(r"https?://[^\s\"'<>`]+")
 MODEL = re.compile(r"[\"']?model[\"']?\s*[:=]\s*[\"']?([\w./:-]+)", re.I)
@@ -30,8 +30,13 @@ def parse(text):
     text = (text or "").strip()
     keys = KEY.findall(text)
     key = max(keys, key=len) if keys else ""
-    if not key and re.fullmatch(r"[\x21-\x7e]{16,}", text) and not URL.search(text):
-        key = text
+    if not key:
+        # A key in a format we do not know: the longest key-like token once addresses and words are taken out.
+        rest = URL.sub(" ", text)
+        tokens = [token.strip("\"'`,;") for token in re.split(r"[\s=:]+", rest)]
+        tokens = [token for token in tokens if len(token) >= 16 and re.fullmatch(r"[\w.\-]+", token)
+                  and re.search(r"\d", token) and not re.fullmatch(r"[A-Z_]+", token)]
+        key = max(tokens, key=len) if tokens else ""
     url = ""
     for match in URL.findall(text):
         url = re.sub(r"/(chat/completions|completions|models|messages|responses)/?$", "", match.rstrip("/.,;)"))
@@ -54,11 +59,11 @@ def detect(text):
         exact = [item["id"] for item in catalog.PRESETS if item.get("key") and re.fullmatch(item["key"], key)]
         if exact:
             return {"key": key, "base": url, "model": model, "presets": exact, "by": "Key 格式", "choose": False}
-        if key.startswith("sk-"):
-            return {"key": key, "base": url, "model": model, "presets": list(catalog.SHARED_KEY_PRESETS),
-                    "by": "这种 sk- 开头的 Key 好几家都在用，请选是哪家", "choose": True}
-    if url:
+    if url:     # an address nobody's preset knows: the person told us where the service is
         return {"key": key, "base": url, "model": model, "presets": ["custom"], "by": "接口地址", "choose": False}
+    if key.startswith("sk-"):
+        return {"key": key, "base": url, "model": model, "presets": list(catalog.SHARED_KEY_PRESETS),
+                "by": "这种 sk- 开头的 Key 好几家都在用，请选是哪家", "choose": True}
     return {"key": key, "base": "", "model": model, "presets": [], "by": "", "choose": False}
 
 
