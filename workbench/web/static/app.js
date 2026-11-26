@@ -13,20 +13,29 @@ async function api(method, path, body) {
   const res = await fetch("/api/" + path, { method, headers: { "X-WB-Token": TOKEN, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty */ }
-  if (!res.ok) throw new Error(data.error || `请求失败（${res.status}）`);
+  if (!res.ok) { const err = new Error(data.error || `请求失败（${res.status}）`); err.fix = data.fix; throw err; }
   return data;
 }
 /* Run an API change; on success keep the new state and re-render, on failure show the sentence. Returns the reply or null. */
 async function act(fn, done) {
   try { const r = await fn(); if (r && r.providers) ST = r; if (done) toast(done); render(); return r || {}; }
-  catch (e) { toast(e.message, "alert-triangle", true); return null; }
+  catch (e) { fail(e); return null; }
+}
+/* An error toast; when installing a component would fix it, the toast offers that. */
+function fail(e) {
+  if (e.fix) { const c = (ST.components || []).find(x => x.id === e.fix);
+    return toast(e.message, "alert-triangle", true, c && c.installable ? { label: "一键安装" + c.name, run: () => installComponent(e.fix) } : { label: "去运行环境", run: () => go("environment") }); }
+  toast(e.message, "alert-triangle", true);
 }
 function icons() { try { window.lucide && lucide.createIcons(); } catch (e) { /* icons are decoration */ } }
-function toast(msg, ic = "check", bad = false) {
+function toast(msg, ic = "check", bad = false, action = null) {
   $$(".toast").forEach(t => t.remove());
   const t = document.createElement("div"); t.className = "toast"; t.setAttribute("role", bad ? "alert" : "status");
   if (bad) t.style.background = "var(--bad)";
-  t.innerHTML = `${I(ic)}<span>${esc(msg)}</span>`; document.body.append(t); icons(); setTimeout(() => t.remove(), bad ? 6000 : 3000);
+  t.innerHTML = `${I(ic)}<span>${esc(msg)}</span>${action ? `<button class="btn sm" data-toast-act>${esc(action.label)}</button>` : ""}`;
+  document.body.append(t); icons();
+  if (action) $("[data-toast-act]", t).onclick = () => { t.remove(); action.run(); };
+  setTimeout(() => t.remove(), action ? 12000 : bad ? 6000 : 3000);
 }
 const badge = (k, t) => `<span class="badge ${k}"><span class="d"></span>${esc(t)}</span>`;
 const sw = (attrs, on, label, disabled = false) => `<label class="switch" title="${esc(label)}"><input type="checkbox" ${attrs} ${on ? "checked" : ""} ${disabled ? "disabled" : ""} aria-label="${esc(label)}"><span></span></label>`;
@@ -38,26 +47,31 @@ const logo = p => { const pr = presetOf(p) || ST.catalog.presets.find(x => x.id 
   const color = pr ? pr.color : { codex_cli: "#111827", claude_cli: "#c2410c", edge: "#0284c7", windows: "#475569" }[p.kind] || "#475569";
   const abbr = pr ? pr.abbr : { codex_cli: "CX", claude_cli: "CC", edge: "E", windows: "W" }[p.kind] || "AI";
   return `<span class="logo2" style="background:${color}">${esc(abbr)}</span>`; };
+const NEEDS_COMPONENT = { edge: "edge_tts", codex_cli: "codex", claude_cli: "claude" };
+const component = id => (ST.components || []).find(c => c.id === id);
 function providerStatus(p) {
   if (!p.enabled) return ["", "已停用"];
+  const c = component(NEEDS_COMPONENT[p.kind]);
+  if (c && c.state === "missing") return ["bad", "缺" + c.name];
   if (kindOf(p).key && !p.has_key) return ["warn", "缺少 Key"];
   return ["ok", "已启用"];
 }
-const usable = p => p && p.enabled && (!kindOf(p).key || p.has_key);
+const usable = p => p && p.enabled && (!kindOf(p).key || p.has_key) && !((c => c && c.state === "missing")(component(NEEDS_COMPONENT[p.kind])));
 const byId = id => ST.providers.find(p => p.id === id);
 function routeOk(cap) { const r = ST.routes[cap] || []; return usable(byId(r[0])) || usable(byId(r[1])); }
 
 /* ---------- shell ---------- */
 const NAV = [
   ["工作区", [["overview", "layout-dashboard", "总览"], ["projects", "clapperboard", "视频项目"], ["benchmark", "scan-search", "对标拆解"], ["templates", "layout-template", "模板库"], ["library", "film", "素材库"], ["queue", "list-video", "任务队列"]]],
-  ["配置中心", [["models", "cpu", "模型与服务"], ["modules", "blocks", "功能模块"], ["platforms", "smartphone", "发布平台"], ["brand", "store", "品牌与门店"], ["words", "shield-alert", "违规词库"], ["system", "sliders-horizontal", "系统"]]],
+  ["配置中心", [["models", "cpu", "模型与服务"], ["modules", "blocks", "功能模块"], ["platforms", "smartphone", "发布平台"], ["brand", "store", "品牌与门店"], ["words", "shield-alert", "违规词库"], ["environment", "package-check", "运行环境"], ["system", "sliders-horizontal", "系统"]]],
 ];
 function renderRail() {
   $("#rail").innerHTML = `<div class="logo"><span class="logo-mark">${I("clapperboard")}</span><div>视频工作台<small>门店短视频生产</small></div></div>` +
     NAV.map(([g, items]) => `<div class="group">${g}</div>` + items.map(([id, ic, label]) =>
-      `<button class="nav" data-go="${id}" ${UI.route === id ? 'aria-current="page"' : ""}>${I(ic)}<span>${label}</span>${PLANNED[id] ? `<span class="tag">第 ${PLANNED[id].step} 步</span>` : ""}</button>`).join("")).join("") +
+      `<button class="nav" data-go="${id}" ${UI.route === id ? 'aria-current="page"' : ""}>${I(ic)}<span>${label}</span>${PLANNED[id] ? `<span class="tag">第 ${PLANNED[id].step} 步</span>` : id === "environment" && missingCount() ? `<span class="badge">${missingCount()}</span>` : ""}</button>`).join("")).join("") +
     `<div class="rail-foot"><span class="live">本机服务运行中</span><span>v${esc(ST.env.version)} · 设置只存在这台电脑上</span></div>`;
 }
+function missingCount() { return (ST.components || []).filter(c => c.state === "missing" && c.installable).length; }
 function go(route) { UI.route = route; try { history.replaceState(null, "", "#" + route); } catch (e) { /* ignore */ } render(); window.scrollTo({ top: 0 }); }
 function render() {
   if (!ST) return;
@@ -74,8 +88,9 @@ PAGES.overview = () => {
   const mods = ST.catalog.modules, on = mods.filter(m => ST.modules[m.id].enabled);
   const blocked = on.filter(m => m.needs.some(c => !routeOk(c)));
   const routes = ST.catalog.capabilities.map(c => { const [a, b] = ST.routes[c.id] || ["", ""]; const pa = byId(a), pb = byId(b);
-    return `<tr><td><b>${c.name}</b><p class="small muted">${c.use}</p></td><td>${pa ? badge(usable(pa) ? "ok" : "warn", pa.name + (usable(pa) ? "" : "（不可用）")) : badge("bad", "未设置")}</td><td class="muted">${pb ? esc(pb.name) : "—"}</td></tr>`; }).join("");
+    return `<tr><td><b>${c.name}</b><p class="small muted">${c.use}</p></td><td>${pa ? badge(usable(pa) ? "ok" : "warn", pa.name + (usable(pa) ? "" : `（${providerStatus(pa)[1]}）`)) : badge("bad", "未设置")}</td><td class="muted">${pb ? esc(pb.name) : "—"}</td></tr>`; }).join("");
   const todo = [];
+  (ST.components || []).filter(c => c.state === "missing" && (c.required || ST.providers.some(p => p.enabled && NEEDS_COMPONENT[p.kind] === c.id))).forEach(c => todo.push(["download", `缺少${c.name}（${c.for}）${c.installable ? "，可以一键安装" : ""}`, "environment"]));
   ST.providers.filter(p => p.enabled && kindOf(p).key && !p.has_key).forEach(p => todo.push(["key-round", `${p.name} 还没有填 API Key`, "models"]));
   blocked.forEach(m => todo.push(["link-2", `「${m.name}」需要${m.needs.filter(c => !routeOk(c)).map(capName).join("、")}，还没有可用的服务`, "models"]));
   if (!ST.shops.length) todo.push(["store", "还没有填门店资料，文案只能描述画面，讲不出卖点", "brand"]);
@@ -110,12 +125,12 @@ function planned(route) { const p = PLANNED[route];
 /* ---------- 模型与服务 ---------- */
 PAGES.models = () => {
   const rows = ST.catalog.capabilities.map(c => { const need = ST.catalog.route_needs[c.id] || c.id; const pair = ST.routes[c.id] || ["", ""];
-    const opts = sel => `<option value="">不使用</option>` + ST.providers.filter(p => p.caps.includes(need)).map(p => `<option value="${esc(p.id)}" ${p.id === sel ? "selected" : ""}>${esc(p.name)}${usable(p) ? "" : p.enabled ? "（缺少 Key）" : "（已停用）"}</option>`).join("");
+    const opts = sel => `<option value="">不使用</option>` + ST.providers.filter(p => p.caps.includes(need)).map(p => `<option value="${esc(p.id)}" ${p.id === sel ? "selected" : ""}>${esc(p.name)}${usable(p) ? "" : `（${providerStatus(p)[1]}）`}</option>`).join("");
     return `<tr><td><b>${c.name}</b><p class="small muted">${c.use}</p></td><td><select class="sel" data-route="${c.id}" data-slot="0" aria-label="${c.name}首选">${opts(pair[0])}</select></td><td><select class="sel" data-route="${c.id}" data-slot="1" aria-label="${c.name}备用">${opts(pair[1])}</select></td><td>${routeOk(c.id) ? badge("ok", "可用") : badge("bad", "没有可用服务")}</td></tr>`; }).join("");
   const list = ST.providers.map(p => { const [k, t] = providerStatus(p);
     return `<div class="prov">${logo(p)}<div style="min-width:0"><div class="row" style="gap:8px"><b>${esc(p.name)}</b><span class="badge">${esc(kindOf(p).label)}</span>${badge(k, t)}${p.has_key ? `<span class="small mono muted">${esc(p.key_hint)}</span>` : ""}</div>
       <p class="small muted">${esc(p.note || (p.model ? "模型 " + p.model : ""))}${p.base && p.kind === "openai" ? ` · <span class="mono">${esc(p.base)}</span>` : ""}</p><div class="caps">${p.caps.map(c => `<span class="badge info">${capName(c)}</span>`).join("")}</div></div>
-      <div class="actions"><button class="btn sm" data-test="${esc(p.id)}">${I("plug-zap")}测试</button><button class="btn sm" data-prov="${esc(p.id)}">${I("settings-2")}配置</button></div></div>`; }).join("");
+      <div class="actions">${(c => c && c.state === "missing" && c.installable ? `<button class="btn primary sm" data-install="${c.id}">${I("download")}一键安装</button>` : "")(component(NEEDS_COMPONENT[p.kind]))}<button class="btn sm" data-test="${esc(p.id)}">${I("plug-zap")}测试</button><button class="btn sm" data-prov="${esc(p.id)}">${I("settings-2")}配置</button></div></div>`; }).join("");
   return phead("模型与服务", "每项能力选一个首选服务和一个备用服务。粘贴 API Key 就能添加 DeepSeek、通义、Kimi、智谱、豆包、硅基流动、OpenAI、Gemini、Claude 等服务。",
     `<button class="btn primary" data-act="addprov">${I("clipboard-paste")}粘贴 Key 添加服务</button>`) + `
   <div class="card"><div class="hd"><div class="t"><h2>能力分配</h2><span class="small muted">只列出支持这项能力的服务，改了马上保存</span></div></div><div class="tw"><table class="t"><thead><tr><th style="width:30%">能力</th><th>首选</th><th>备用</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></div>
@@ -130,37 +145,44 @@ AFTER.models = () => {
 /* add service: paste → detect → models → add */
 const AP = {};
 function addProvider() {
-  Object.assign(AP, { text: "", preset: "", base: "", key: "", keyHint: "", name: "", by: "", models: null, picked: new Set(), caps: {}, busy: "" });
+  Object.assign(AP, { text: "", preset: "", base: "", key: "", keyHint: "", keyFound: false, name: "", by: "", choose: [], models: null, picked: new Set(), caps: {}, busy: "" });
   openModal("apmodal", "添加服务"); drawAP();
 }
 function presetById(id) { return ST.catalog.presets.find(x => x.id === id); }
 function drawAP() {
   const box = $("#apmodal .bd"); if (!box) return;
   const pr = presetById(AP.preset);
-  const chips = ST.catalog.presets.map(x => `<button class="btn sm ${AP.preset === x.id ? "dark" : ""}" data-preset="${x.id}"><span class="logo2" style="background:${x.color};width:18px;height:18px;border-radius:5px;font-size:9px">${esc(x.abbr)}</span>${esc(x.name)}</button>`).join("");
+  const chips = ST.catalog.presets.map(x => `<button class="btn sm ${AP.preset === x.id ? "dark" : ""}" ${AP.choose.includes(x.id) && !AP.preset ? 'style="border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)"' : ""} data-preset="${x.id}"><span class="logo2" style="background:${x.color};width:18px;height:18px;border-radius:5px;font-size:9px">${esc(x.abbr)}</span>${esc(x.name)}</button>`).join("");
   let models = "";
-  if (AP.models) models = AP.models.length ? `<div class="stack"><div class="row between"><b>这个 Key 可用的模型（${AP.models.length}）</b><span class="small muted">勾选要用的；能力是按名称猜的，点一下可以改</span></div>
+  if (AP.models) models = AP.models.length ? `<div class="stack" id="apmodels"><div class="row between"><b>这个 Key 可用的模型（${AP.models.length}）</b><span class="small muted">勾选要用的；能力是按名称猜的，点一下可以改</span></div>
     <div class="card tw" style="box-shadow:none;max-height:300px;overflow:auto"><table class="t"><thead><tr><th></th><th>模型</th><th>能力</th></tr></thead><tbody>${AP.models.map(m => `<tr><td><input type="checkbox" data-pm="${esc(m.id)}" ${AP.picked.has(m.id) ? "checked" : ""} aria-label="${esc(m.id)}"></td><td class="mono small">${esc(m.id)}</td>
       <td><div class="caps">${kindCaps(pr).map(c => `<button class="badge ${(AP.caps[m.id] || []).includes(c) ? "info" : ""}" data-pc="${esc(m.id)}|${c}" style="cursor:pointer">${capName(c)}</button>`).join("")}</div></td></tr>`).join("")}</tbody></table></div></div>`
-    : `<p class="small" style="color:var(--warn)">这个 Key 下没有读到模型，可以在下面手动填一个模型名。</p><div class="field"><label for="apmodel">模型名</label><input id="apmodel" class="in mono" placeholder="例如 deepseek-chat"></div>`;
+    : `<div class="stack" id="apmodels"><p class="small" style="color:var(--warn)">这个 Key 下没有读到模型，可以在下面手动填一个模型名。</p><div class="field"><label for="apmodel">模型名</label><input id="apmodel" class="in mono" placeholder="例如 deepseek-chat"></div></div>`;
   box.innerHTML = `
     <div class="field"><div class="row between"><label for="aptext">粘贴</label><button class="btn sm" data-appaste>${I("clipboard-paste")}从剪贴板粘贴</button></div>
       <textarea id="aptext" class="ta mono" rows="3" placeholder="粘贴 API Key；也可以粘贴“接口地址 + Key”、环境变量或一整段 curl 命令">${esc(AP.text)}</textarea>
       <span class="hint">只在这台电脑上用：Key 保存在 Windows 凭据管理器里，不会写进设置文件或日志。</span></div>
-    <div class="field"><label>${AP.preset ? "识别结果，不对可以换" : "或者直接选"}</label><div class="row" style="gap:6px">${chips}</div></div>
+    ${AP.choose.length && !AP.preset ? `<p class="small" style="color:var(--warn)">${I("info")} ${esc(AP.by)}。选好后只会把 Key 发给你选的那一家。</p>` : ""}
+    <div class="field"><label>${AP.preset ? "识别结果，不对可以换" : AP.choose.length ? "这个 Key 是哪家的？" : "或者直接选"}</label><div class="row" style="gap:6px">${chips}</div></div>
     ${AP.busy ? `<p class="row small">${I("loader")}${esc(AP.busy)}</p>` : ""}
     ${pr ? `<div class="card" style="box-shadow:none;background:var(--sunken)"><div class="bd stack">
       <div class="row">${`<span class="logo2" style="background:${pr.color}">${esc(pr.abbr)}</span>`}<div style="flex:1;min-width:0"><b>${esc(pr.name)}</b><p class="small muted">${AP.by ? "依据：" + esc(AP.by) : "手动选择"}</p></div></div>
       <div class="form"><div class="field"><label for="apname">名称</label><input id="apname" class="in" value="${esc(AP.name || pr.name)}"></div>
-        <div class="field"><label for="apkey">API Key</label><input id="apkey" class="in mono" type="password" value="${esc(AP.key)}" placeholder="粘贴 Key" autocomplete="off"></div>
+        <div class="field"><label for="apkey">API Key</label><input id="apkey" class="in mono" type="password" value="${esc(AP.key)}" placeholder="${AP.keyFound ? "已从粘贴内容取到 " + esc(AP.keyHint) + "，不用再填" : "粘贴 Key"}" autocomplete="off"></div>
         ${pr.kind === "openai" ? `<div class="field full"><label for="apbase">接口地址</label><input id="apbase" class="in mono" value="${esc(AP.base || pr.base)}" placeholder="https://…/v1"></div>` : ""}</div></div></div>` : ""}
     ${models}`;
-  const foot = $("#apmodal .ft");
-  foot.innerHTML = `<button class="btn" data-close>取消</button>${pr && !AP.models ? `<button class="btn" data-apmodels ${AP.busy ? "disabled" : ""}>${I("list")}读取可用模型</button>` : ""}
-    <button class="btn primary" data-apsave ${pr && AP.models && (AP.picked.size || !AP.models.length) && !AP.busy ? "" : "disabled"}>${I("plus")}添加</button>`;
-  icons();
+  drawFoot();
   const ta = $("#aptext"); ta.oninput = debounce(() => { AP.text = ta.value; detectPaste(); }, 450);
-  ["apname", "apkey", "apbase"].forEach(id => { const el = $("#" + id); if (el) el.oninput = () => { AP[{ apname: "name", apkey: "key", apbase: "base" }[id]] = el.value; if (id !== "apname") AP.models = null; }; });
+  ["apname", "apkey", "apbase"].forEach(id => { const el = $("#" + id); if (el) el.oninput = () => { AP[{ apname: "name", apkey: "key", apbase: "base" }[id]] = el.value;
+    if (id !== "apname" && AP.models) { AP.models = null; AP.picked = new Set(); const list = $("#apmodels"); if (list) list.remove(); drawFoot(); } }; });
+}
+/* The buttons depend on whether models were read for the current key and address; redraw them alone so typing keeps focus. */
+function drawFoot() {
+  const pr = presetById(AP.preset), foot = $("#apmodal .ft"); if (!foot) return;
+  const canSave = pr && AP.models && (AP.picked.size || !AP.models.length) && !AP.busy;
+  foot.innerHTML = `<button class="btn" data-close>取消</button>${pr && !AP.models ? `<button class="btn" data-apmodels ${AP.busy ? "disabled" : ""}>${I("list")}读取可用模型</button>` : ""}
+    <button class="btn primary" data-apsave ${canSave ? "" : "disabled"}>${I("plus")}添加</button>`;
+  icons();
 }
 const kindCaps = pr => pr ? ST.catalog.kinds[pr.kind].caps : [];
 function debounce(fn, ms) { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; }
@@ -169,31 +191,32 @@ async function detectPaste() {
   AP.busy = "正在识别…"; drawAP(); $("#aptext").focus();
   try {
     const r = await api("POST", "providers/detect", { text: AP.text });
-    AP.key = r.key || AP.key; AP.base = r.base || ""; AP.by = r.by; AP.preset = r.presets[0] || ""; AP.name = ""; AP.models = null;
-    if (r.presets.length > 1) AP.by += `（可能是 ${r.presets.map(id => presetById(id).name).join("、")}）`;
+    AP.keyFound = r.key_found; AP.keyHint = r.key_hint; AP.base = r.base || ""; AP.by = r.by; AP.name = ""; AP.models = null;
+    AP.choose = r.choose ? r.presets : []; AP.preset = r.choose ? "" : (r.presets[0] || "");
     AP.busy = ""; drawAP();
-    if (AP.preset && AP.key) loadModels();
-  } catch (e) { AP.busy = ""; drawAP(); toast(e.message, "alert-triangle", true); }
+    if (AP.preset && (AP.keyFound || AP.key)) loadModels();
+  } catch (e) { AP.busy = ""; drawAP(); fail(e); }
 }
 async function loadModels() {
   const pr = presetById(AP.preset); if (!pr) return;
-  if (!AP.key && pr.kind !== "minimax") return toast("先填 API Key", "info");
-  AP.busy = "正在读取可用模型…"; drawAP();
+  if (!AP.key && !AP.keyFound && pr.kind !== "minimax") return toast("先填 API Key", "info");
+  AP.busy = "正在向 " + pr.name + " 读取可用模型…"; drawAP();
   try {
-    const r = await api("POST", "providers/models", { kind: pr.kind, base: pr.kind === "openai" ? (AP.base || pr.base) : "", key: AP.key });
+    const r = await api("POST", "providers/models", { kind: pr.kind, base: pr.kind === "openai" ? (AP.base || pr.base) : "", key: AP.key, paste: AP.text });
     AP.models = r.models; AP.caps = Object.fromEntries(r.models.map(m => [m.id, m.caps]));
     const first = r.models.find(m => m.caps.length);
     AP.picked = new Set(first ? [first.id] : []);
-  } catch (e) { toast(e.message, "alert-triangle", true); }
+  } catch (e) { fail(e); }
   AP.busy = ""; drawAP();
 }
 async function saveProvider() {
   const pr = presetById(AP.preset);
+  if (!pr || !AP.models) return toast("先读取可用模型", "info");
   let models = [...AP.picked];
   if (!AP.models.length) { const m = ($("#apmodel") || {}).value || ""; models = m.trim() ? [m.trim()] : []; AP.caps[m.trim()] = kindCaps(pr).filter(c => c !== "video" && c !== "asr"); }
   const caps = [...new Set(models.flatMap(m => AP.caps[m] || []))];
   const entry = { kind: pr.kind, preset: pr.id, name: ($("#apname") || {}).value || pr.name, base: pr.kind === "openai" ? (AP.base || pr.base) : "", models, caps, model_caps: Object.fromEntries(models.map(m => [m, AP.caps[m] || []])) };
-  if (await act(() => api("POST", "providers", { entry, key: AP.key }), `已添加 ${entry.name}，可以在能力分配里选它`)) closeAll();
+  if (await act(() => api("POST", "providers", { entry, key: AP.key, paste: AP.text }), `已添加 ${entry.name}，可以在能力分配里选它`)) closeAll();
 }
 
 /* provider drawer */
@@ -226,7 +249,7 @@ function providerDrawer(id) {
     }
   });
 }
-async function testProvider(id) { toast("正在测试…", "loader"); try { const r = await api("POST", `providers/${encodeURIComponent(id)}/test`); toast(r.message, "plug-zap"); } catch (e) { toast(e.message, "alert-triangle", true); } }
+async function testProvider(id) { toast("正在测试…", "loader"); try { const r = await api("POST", `providers/${encodeURIComponent(id)}/test`); toast(r.message, "plug-zap"); } catch (e) { fail(e); } }
 
 /* ---------- 功能模块 ---------- */
 PAGES.modules = () => {
@@ -329,7 +352,7 @@ AFTER.brand = () => $$("[data-sh]").forEach(el => el.oninput = el.onchange = () 
 PAGES.words = () => {
   const W = UI.wordsDraft || (UI.wordsDraft = JSON.parse(JSON.stringify(ST.wording)));
   const builtin = ST.catalog.builtin_rules.map(r => `<tr><td>${sw(`data-wb="${r.id}"`, !W.disabled.includes(r.id), r.reason)}</td><td><b>${esc(r.reason)}</b></td><td class="mono small muted" style="max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.pattern)}">${esc(r.pattern)}</td><td>${badge("", "内置")}</td></tr>`).join("");
-  const custom = W.custom.map((r, i) => `<tr><td>${sw(`data-wc="${i}"`, r.enabled !== false, r.reason)}</td><td><b>${esc(r.reason)}</b></td><td class="small">${esc(r.words || r.pattern)}</td><td><button class="btn ghost sm" data-wdel="${i}" aria-label="删除">${I("trash-2")}</button></td></tr>`).join("");
+  const custom = W.custom.map((r, i) => `<tr><td>${sw(`data-wc="${i}"`, r.enabled !== false, r.reason)}</td><td><b>${esc(r.reason)}</b></td><td class="small">${esc(r.source || r.pattern)}${r.regex ? ' <span class="badge">正则</span>' : ""}</td><td><button class="btn ghost sm" data-wdel="${i}" aria-label="删除">${I("trash-2")}</button></td></tr>`).join("");
   return phead("违规词库", "旁白、封面和各平台文案会对照这里的规则提醒。可以关掉不适用的内置规则，也可以加行业自己的词。只是提醒，不代替法律审核。", `<button class="btn primary" data-act="savewords">保存</button>`) + `
   <div class="split"><div class="stack">
     <div class="card tw"><div class="hd"><h2>自定义规则</h2></div><table class="t"><thead><tr><th>启用</th><th>说明</th><th>词</th><th></th></tr></thead><tbody>${custom || `<tr><td colspan="4" class="muted">还没有自定义规则。</td></tr>`}</tbody></table>
@@ -357,6 +380,48 @@ PAGES.system = () => { const s = ST.system;
     <div class="row"><button class="btn" data-act="export">${I("download")}导出设置</button><label class="btn">${I("upload")}导入设置<input type="file" id="sy-import" accept="application/json" hidden></label></div></div></div></div>`; };
 AFTER.system = () => { const f = $("#sy-import"); if (f) f.onchange = async () => { let data; try { data = JSON.parse(await f.files[0].text()); } catch (e) { return toast("这个文件不是设置文件", "alert-triangle", true); } act(() => api("POST", "import", { data }), "已导入，API Key 需要重新填"); }; };
 
+/* ---------- 运行环境 ---------- */
+PAGES.environment = () => {
+  const rows = (ST.components || []).map(c => {
+    const st = c.state === "ok" ? badge("ok", "已就绪") : c.state === "unsupported" ? badge("", "这台电脑不需要") : badge(c.required ? "bad" : "warn", c.required ? "缺少（必需）" : "缺少");
+    const running = ST.installing && ST.installing[c.id];
+    const acts = [
+      c.state === "missing" && c.installable ? `<button class="btn ${c.required ? "primary" : ""} sm" data-install="${c.id}" ${running ? "disabled" : ""}>${I(running ? "loader" : "download")}${running ? "安装中" : "一键安装"}</button>` : "",
+      c.state === "missing" && !c.installable && c.url ? `<a class="btn sm" href="${esc(c.url)}" target="_blank" rel="noopener">${I("external-link")}去下载</a>` : "",
+      c.state === "ok" && c.login ? `<button class="btn sm" data-login="${c.id}">${I("log-in")}登录</button>` : "",
+    ].join("");
+    return `<tr><td><b>${esc(c.name)}</b><p class="small muted">${esc(c.for)}</p></td><td>${st}</td><td class="mono small muted" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(c.detail)}">${esc(c.detail)}</td><td><div class="actions" style="justify-content:flex-end">${acts}</div></td></tr>`; }).join("");
+  const missing = (ST.components || []).filter(c => c.state === "missing" && c.installable);
+  return phead("运行环境", "做视频要用到的组件和工具。缺的可以一键安装：Python 组件装在工作台自己的文件夹里，命令行工具用 npm 安装（没有 Node.js 时先用 winget 装）。登录在弹出的窗口里由你自己完成。",
+    `<button class="btn" data-recheck>${I("refresh-cw")}重新检查</button>${missing.length ? `<button class="btn primary" data-act="installall">${I("download")}一键安装全部缺少的（${missing.length}）</button>` : ""}`) + `
+  <div class="card tw"><table class="t"><thead><tr><th>组件</th><th>状态</th><th>位置或版本</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+  <p class="small muted">剪映需要自己下载安装。命令行工具装好后第一次要登录：点「登录」会打开一个窗口，按提示操作。</p>`;
+};
+AFTER.environment = () => { if (ST.installing && Object.keys(ST.installing).length) setTimeout(() => { if (UI.route === "environment" && !$(".drawer")) refreshState(); }, 2000); };
+async function refreshState() { try { ST = await api("GET", "state"); render(); } catch (e) { fail(e); } }
+async function installComponent(id) {
+  try { const r = await api("POST", `environment/${id}/install`); await refreshState(); watchJob(r.job); } catch (e) { fail(e); }
+}
+/* Follow a background job in a drawer: progress sentence plus the command output. */
+function watchJob(jobId) {
+  openDrawer("安装", "在后台运行，可以关掉这个窗口，装好后状态会自动更新。", "download",
+    `<div class="stack"><p id="job-note" class="row">${I("loader")}<span>准备中…</span></p><div class="bar"><i id="job-bar" style="width:5%"></i></div>
+     <pre id="job-log" class="prompt" style="max-height:360px;font-size:12px"></pre></div>`, `<button class="btn" data-close>关闭</button>`);
+  let since = 0;
+  const tick = async () => {
+    let j; try { j = await api("GET", `jobs/${jobId}?since=${since}`); } catch (e) { return fail(e); }
+    since = j.next;
+    const log = $("#job-log"); if (log) { log.textContent += j.lines.join("\n") + (j.lines.length ? "\n" : ""); log.scrollTop = log.scrollHeight; }
+    const note = $("#job-note"); if (note) note.innerHTML = `${I(j.status === "done" ? "check" : j.status === "failed" ? "x" : "loader")}<span>${esc(j.status === "failed" ? j.error : j.note)}</span>`;
+    const bar = $("#job-bar"); if (bar) bar.style.width = (j.status === "done" ? 100 : j.percent || 10) + "%";
+    icons();
+    if (j.status === "running") return setTimeout(tick, 800);
+    await refreshState();
+    toast(j.status === "done" ? j.title + "完成" : j.error, j.status === "done" ? "check" : "alert-triangle", j.status !== "done");
+  };
+  tick();
+}
+
 /* ---------- drawers & modals ---------- */
 function openDrawer(title, sub, ic, body, foot) {
   closeAll();
@@ -374,7 +439,7 @@ function openModal(id, title) {
     const b = e.target.closest("button, input[type=checkbox]"); if (!b) return;
     if (b.closest("[data-close]")) return closeAll();
     if (b.dataset.appaste !== undefined) { try { AP.text = await navigator.clipboard.readText(); drawAP(); detectPaste(); } catch (er) { $("#aptext").focus(); toast("没能读剪贴板，请按 Ctrl+V 粘贴", "info"); } return; }
-    if (b.dataset.preset) { AP.preset = b.dataset.preset; AP.by = ""; AP.name = ""; AP.base = presetById(AP.preset).base; AP.models = null; drawAP(); if (AP.key) loadModels(); return; }
+    if (b.dataset.preset) { AP.preset = b.dataset.preset; AP.by = ""; AP.name = ""; AP.base = presetById(AP.preset).base || AP.base; AP.models = null; drawAP(); if (AP.key || AP.keyFound) loadModels(); return; }
     if (b.dataset.apmodels !== undefined) return loadModels();
     if (b.dataset.pm) { b.checked ? AP.picked.add(b.dataset.pm) : AP.picked.delete(b.dataset.pm); return drawAP(); }
     if (b.dataset.pc) { const [mid, cap] = b.dataset.pc.split("|"); const c = AP.caps[mid] || []; AP.caps[mid] = c.includes(cap) ? c.filter(x => x !== cap) : [...c, cap]; return drawAP(); }
@@ -411,6 +476,9 @@ document.addEventListener("click", async e => {
   const t = e.target.closest("button, [data-go], [data-pi], [data-si]"); if (!t || t.closest(".drawer, .modal")) return;
   if (t.dataset.go) return go(t.dataset.go);
   if (t.dataset.test) return testProvider(t.dataset.test);
+  if (t.dataset.install) return installComponent(t.dataset.install);
+  if (t.dataset.login) { try { const r = await api("POST", `environment/${t.dataset.login}/login`); toast(r.message, "log-in"); } catch (er) { fail(er); } return; }
+  if (t.dataset.recheck !== undefined) { await refreshState(); return toast("已重新检查"); }
   if (t.dataset.prov) return providerDrawer(t.dataset.prov);
   if (t.dataset.mod) return moduleDrawer(t.dataset.mod);
   if (t.dataset.mg) { UI.modGroup = t.dataset.mg; return render(); }
@@ -421,6 +489,7 @@ document.addEventListener("click", async e => {
   try {
     if (a === "legacy") { const r = await api("POST", "legacy"); return toast(r.message, "app-window"); }
     if (a === "addprov") return addProvider();
+    if (a === "installall") { for (const c of ST.components.filter(x => x.state === "missing" && x.installable)) { await api("POST", `environment/${c.id}/install`); } await refreshState(); return toast("已开始安装，可以在列表里看进度", "download"); }
     if (a === "addplat") { UI.platDraft.push({ name: "新平台", enabled: true, cover: "9:16", title_max: 30, tags_max: 5, body: false, tone: "", top: 320, side: 120, bottom: 420 }); UI.platform = UI.platDraft.length - 1; return render(); }
     if (a === "delplat") { UI.platDraft.splice(UI.platform, 1); UI.platform = 0; return render(); }
     if (a === "saveplat") { if (await act(() => api("PUT", "platforms", { platforms: UI.platDraft }), "已保存")) { UI.platDraft = null; render(); } return; }
@@ -428,7 +497,7 @@ document.addEventListener("click", async e => {
     if (a === "delshop") { UI.shopDraft.splice(UI.shop, 1); UI.shop = 0; return render(); }
     if (a === "defshop") { UI.shopDraft.forEach((s, i) => s.default = i === UI.shop); return render(); }
     if (a === "saveshops") { const shops = UI.shopDraft.map(s => ({ ...s, points: (s.points || []).join("\n") })); if (await act(() => api("PUT", "shops", { shops }), "已保存")) { UI.shopDraft = null; render(); } return; }
-    if (a === "addword") { const words = $("#w-words").value.trim(); if (!words) return toast("先填要提醒的词", "info"); if (UI.wordsDraft.custom.some(r => (r.words || r.pattern) === words)) return toast("这些词已经在规则里了", "info"); UI.wordsDraft.custom.push({ pattern: words, words, reason: $("#w-reason").value.trim() || "自定义", regex: $("#w-regex").checked, enabled: true }); return render(); }
+    if (a === "addword") { const words = $("#w-words").value.trim(); if (!words) return toast("先填要提醒的词", "info"); if (UI.wordsDraft.custom.some(r => r.source === words)) return toast("这些词已经在规则里了", "info"); UI.wordsDraft.custom.push({ source: words, reason: $("#w-reason").value.trim() || "自定义", regex: $("#w-regex").checked, enabled: true }); return render(); }
     if (a === "savewords") { if (await act(() => api("PUT", "wording", UI.wordsDraft), "已保存")) { UI.wordsDraft = null; render(); } return; }
     if (a === "testwords") { const r = await api("POST", "wording/test", { text: $("#w-test").value }); $("#w-hits").innerHTML = r.hits.length ? r.hits.map(h => `<p style="color:var(--bad)">“${esc(h.phrase)}” · ${esc(h.reason)}</p>`).join("") : `<p style="color:var(--ok)">没有发现疑似违规说法。</p>`; return; }
     if (a === "savesys") return act(() => api("PUT", "system", { values: { port: parseInt($("#sy-port").value, 10), open_window: $("#sy-open").checked } }), "已保存");

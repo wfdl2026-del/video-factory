@@ -15,7 +15,7 @@ HOME = tempfile.mkdtemp(prefix="vw-console-test-")
 os.environ["VIDEO_WORKBENCH_HOME"] = HOME
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from workbench.web import catalog, providers  # noqa: E402
+from workbench.web import catalog, environment, providers  # noqa: E402
 from workbench.web.keystore import FileStore, hint  # noqa: E402
 from workbench.web.server import Console, make_server  # noqa: E402
 from workbench.web.settings import Settings  # noqa: E402
@@ -24,14 +24,23 @@ GOOD_KEY = "sk-" + "a1" * 16
 
 
 class FakeModels(BaseHTTPRequestHandler):
-    """An OpenAI-compatible /models endpoint that accepts only GOOD_KEY."""
+    """An OpenAI-compatible /models endpoint that accepts only GOOD_KEY and records who asked."""
 
     models = ("deepseek-chat", "qwen-vl-max", "text-embedding-v3")
+    seen = []
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
+        type(self).seen.append(self.headers.get("Authorization", ""))
+        if self.path.endswith("/echo/models"):
+            body = json.dumps({"error": {"message": f"Incorrect API key provided: {self.headers.get('Authorization', '')[7:]}"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not self.path.endswith("/models"):
             self.send_response(404)
             self.end_headers()
@@ -46,6 +55,10 @@ class FakeModels(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class Decoy(FakeModels):
+    seen = []
 
 
 def serve(handler):
@@ -69,12 +82,17 @@ class PasteDetection(unittest.TestCase):
             found = providers.detect(key)
             self.assertEqual(found["presets"][0], preset, key)
             self.assertEqual(found["key"], key)
-            self.assertFalse(found["probe"])
+            self.assertFalse(found["choose"])
 
-    def test_plain_sk_key_is_probed(self):
+    def test_plain_sk_key_asks_which_service(self):
         found = providers.detect(GOOD_KEY)
-        self.assertTrue(found["probe"])
+        self.assertTrue(found["choose"])
         self.assertEqual(found["presets"][:2], ["deepseek", "qwen"])
+
+    def test_service_errors_never_repeat_the_key(self):
+        message = providers.redact(f"Incorrect API key provided: {GOOD_KEY}", GOOD_KEY)
+        self.assertNotIn(GOOD_KEY, message)
+        self.assertNotIn(GOOD_KEY[:10], providers.redact(f"key {GOOD_KEY[:10]}***", GOOD_KEY))
 
     def test_address_or_name_wins_over_key_format(self):
         found = providers.detect(f"DEEPSEEK_API_KEY={GOOD_KEY}")
@@ -133,6 +151,20 @@ class SettingsRules(unittest.TestCase):
         self.settings.delete_provider(provider_id)
         self.assertEqual(self.keys.get(provider_id), "")
 
+    def test_new_model_list_and_default_model_save_together(self):
+        provider_id = self.settings.add_provider({"kind": "openai", "preset": "kimi", "base": "https://api.moonshot.cn/v1",
+                                                  "models": ["old-model"], "caps": ["write"]}, GOOD_KEY)
+        self.settings.edit_provider(provider_id, {"models": ["old-model", "new-model"], "model": "new-model"})
+        saved = next(item for item in self.settings.raw()["providers"] if item["id"] == provider_id)
+        self.assertEqual(saved["model"], "new-model")
+
+    def test_regex_rule_keeps_its_meaning_after_saving_again(self):
+        self.settings.set_wording([], [{"source": "包.*过", "regex": True, "reason": "承诺"}])
+        stored = self.settings.raw()["wording"]["custom"]
+        self.settings.set_wording([], stored)
+        self.settings.set_wording([], self.settings.raw()["wording"]["custom"])
+        self.assertIn(("包.*过", "承诺"), self.settings.wording_rules())
+
     def test_builtin_services_cannot_be_deleted(self):
         with self.assertRaisesRegex(ValueError, "内置"):
             self.settings.delete_provider("codex")
@@ -150,12 +182,12 @@ class SettingsRules(unittest.TestCase):
         self.assertFalse(self.settings.module("feishu")[0])
 
     def test_custom_words_are_escaped_and_used(self):
-        self.settings.set_wording(["builtin-0"], [{"pattern": "秒杀、包过", "reason": "教培禁用"}])
+        self.settings.set_wording(["builtin-0"], [{"source": "秒杀、包过", "reason": "教培禁用"}])
         rules = self.settings.wording_rules()
         self.assertIn(("秒杀|包过", "教培禁用"), rules)
         self.assertNotIn(catalog.BUILTIN_RULES[0]["pattern"], [pattern for pattern, _ in rules])
         with self.assertRaisesRegex(ValueError, "写法不对"):
-            self.settings.set_wording([], [{"pattern": "(", "regex": True}])
+            self.settings.set_wording([], [{"source": "(", "regex": True}])
 
     def test_shops_and_platforms(self):
         self.settings.set_shops([{"name": "清爽理发", "points": "老师傅\n渐变推剪", "industry": "美发 / 理发"}])
@@ -172,6 +204,7 @@ class ConsoleApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fake, cls.fake_base = serve(FakeModels)
+        cls.decoy, cls.decoy_base = serve(Decoy)
         folder = Path(tempfile.mkdtemp(dir=HOME))
         cls.opened = []
         cls.console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")), legacy=lambda: cls.opened.append(1))
@@ -181,8 +214,9 @@ class ConsoleApi(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.fake.shutdown()
+        for server in (cls.server, cls.fake, cls.decoy):
+            server.shutdown()
+            server.server_close()
 
     def call(self, method, path, body=None, token=True, host=None):
         headers = {"Content-Type": "application/json"}
@@ -216,19 +250,27 @@ class ConsoleApi(unittest.TestCase):
             with self.assertRaises(HTTPError):
                 urlopen(self.base + path, timeout=10)
 
-    def test_paste_probe_models_and_add(self):
-        original = {preset: catalog.PRESET_BY_ID[preset]["base"] for preset in ("deepseek", "qwen")}
+    def test_paste_choose_models_and_add(self):
+        original = {preset: catalog.PRESET_BY_ID[preset]["base"] for preset in catalog.SHARED_KEY_PRESETS}
+        FakeModels.seen.clear()
+        Decoy.seen.clear()
         try:
-            catalog.PRESET_BY_ID["deepseek"]["base"] = "http://127.0.0.1:9/v1"   # refuses connections
-            catalog.PRESET_BY_ID["qwen"]["base"] = self.fake_base
-            status, found = self.call("POST", "providers/detect", {"text": GOOD_KEY})
+            for preset in catalog.SHARED_KEY_PRESETS:
+                catalog.PRESET_BY_ID[preset]["base"] = self.decoy_base
+            status, found = self.call("POST", "providers/detect", {"text": f"KEY={GOOD_KEY}"})
         finally:
             for preset, base in original.items():
                 catalog.PRESET_BY_ID[preset]["base"] = base
         self.assertEqual(status, 200)
-        self.assertEqual(found["presets"], ["qwen"])
-        self.assertEqual(found["by"], "试连")
-        status, reply = self.call("POST", "providers/models", {"kind": "openai", "base": self.fake_base, "key": GOOD_KEY})
+        self.assertTrue(found["choose"])
+        self.assertNotIn("key", found)
+        self.assertNotIn(GOOD_KEY, json.dumps(found))
+        self.assertTrue(found["key_found"])
+        self.assertEqual(Decoy.seen, [], "detection must not send the key anywhere")
+        # The person picked a service: the page sends the paste back, only that address is asked.
+        status, reply = self.call("POST", "providers/models", {"kind": "openai", "base": self.fake_base, "paste": f"KEY={GOOD_KEY}"})
+        self.assertEqual(FakeModels.seen, [f"Bearer {GOOD_KEY}"])
+        self.assertEqual(Decoy.seen, [])
         self.assertEqual([item["id"] for item in reply["models"]], sorted(FakeModels.models))
         self.assertEqual(self.call("POST", "providers/models", {"kind": "openai", "base": self.fake_base, "key": "sk-wrong"})[1]["error"],
                          "服务拒绝了这个 Key（没有权限或已失效）。")
@@ -241,6 +283,49 @@ class ConsoleApi(unittest.TestCase):
         status, tested = self.call("POST", f"providers/{state['id']}/test")
         self.assertEqual(status, 200, tested)
         self.assertIn("3 个模型", tested["message"])
+        status, exported = self.call("GET", "export")
+        self.assertNotIn(GOOD_KEY, json.dumps(exported))
+        jobs_file = Path(self.console.settings.path).with_name("jobs.json")
+        self.assertFalse(jobs_file.exists() and GOOD_KEY in jobs_file.read_text(encoding="utf-8"))
+
+    def test_service_error_text_is_redacted(self):
+        status, reply = self.call("POST", "providers/models", {"kind": "openai", "base": self.fake_base[:-3] + "/echo", "key": GOOD_KEY})
+        self.assertEqual(status, 422)
+        self.assertIn("Incorrect API key", reply["error"])
+        self.assertNotIn(GOOD_KEY, reply["error"])
+
+    def test_missing_component_offers_install_and_install_runs_as_job(self):
+        demo = {"id": "demo_component", "name": "演示组件", "kind": "python", "module": "vw_demo_component", "package": "vw-demo", "for": "测试"}
+        original_install = environment.install_python
+        environment.COMPONENTS += (demo,)
+        environment.BY_ID[demo["id"]] = demo
+        environment.FOR_PROVIDER["edge"] = "demo_component"
+
+        def fake_install(packages, job):
+            environment.DEPS.mkdir(parents=True, exist_ok=True)
+            job.run([sys.executable, "-c", f"open(r'{environment.DEPS / 'vw_demo_component.py'}', 'w').write('X = 1')"])
+
+        environment.install_python = fake_install
+        try:
+            status, reply = self.call("POST", "providers/edge/test")
+            self.assertEqual(status, 422)
+            self.assertEqual(reply["fix"], "demo_component")
+            status, started = self.call("POST", "environment/demo_component/install")
+            self.assertEqual(status, 200)
+            for _ in range(100):
+                status, job = self.call("GET", f"jobs/{started['job']}")
+                if job["status"] != "running":
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(job["status"], "done", job)
+            states = {row["id"]: row["state"] for row in self.call("GET", "environment")[1]["components"]}
+            self.assertEqual(states["demo_component"], "ok")
+            self.assertEqual(self.call("POST", "providers/edge/test")[0], 200)
+        finally:
+            environment.install_python = original_install
+            environment.COMPONENTS = environment.COMPONENTS[:-1]
+            environment.BY_ID.pop(demo["id"])
+            environment.FOR_PROVIDER["edge"] = "edge_tts"
 
     def test_errors_come_back_as_sentences(self):
         status, reply = self.call("PUT", "modules/shot_list", {"values": {"min_items": 11}})

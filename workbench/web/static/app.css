@@ -286,3 +286,4 @@ table.t { width: 100%; border-collapse: collapse; }
   .search { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.toast .btn { color: var(--ink); background: var(--surface); border-color: transparent; margin-left: 6px; }

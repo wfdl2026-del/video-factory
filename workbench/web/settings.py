@@ -199,10 +199,6 @@ class Settings:
                         pair[:] = ["" if item == provider_id else item for item in pair]
             if "name" in change:
                 provider["name"] = clean_text(change["name"], 30, "名称") or provider["name"]
-            if "model" in change:
-                if provider.get("models") and change["model"] not in provider["models"]:
-                    raise ValueError("这个模型不在已选模型里。")
-                provider["model"] = change["model"]
             if "models" in change:
                 models = [clean_text(model, 120, "模型名") for model in change["models"] if str(model).strip()]
                 if not models:
@@ -210,6 +206,10 @@ class Settings:
                 provider["models"] = models
                 if provider.get("model") not in models:
                     provider["model"] = models[0]
+            if "model" in change:
+                if provider.get("models") and change["model"] not in provider["models"]:
+                    raise ValueError("这个模型不在已选模型里。")
+                provider["model"] = change["model"]
             if "base" in change and provider["kind"] == "openai":
                 base = clean_text(change["base"], 300, "接口地址").rstrip("/")
                 if not re.fullmatch(r"https?://[^\s]+", base):
@@ -302,21 +302,26 @@ class Settings:
         self.update(lambda data: data.__setitem__("shops", checked))
 
     def set_wording(self, disabled, custom):
+        """Custom rules keep what the person typed ("source") and whether it is a regular expression; the
+        pattern is rebuilt from those on every save, so saving again never changes a rule's meaning."""
         builtin = {item["id"] for item in catalog.BUILTIN_RULES}
         rules = []
         for item in custom:
-            pattern = str(item.get("pattern", "")).strip()
+            regex = bool(item.get("regex"))
+            source = str(item.get("source") or item.get("words") or item.get("pattern") or "").strip()
+            if "source" not in item and "words" not in item:
+                regex = True    # rules saved before "source" existed only kept their finished pattern
             reason = clean_text(item.get("reason"), 40, "说明") or "自定义"
-            if not pattern:
+            if not source:
                 raise ValueError("规则不能为空。")
-            if not item.get("regex"):
-                pattern = "|".join(re.escape(word.strip()) for word in re.split(r"[、，,|\s]+", pattern) if word.strip())
+            pattern = source if regex else "|".join(
+                re.escape(word.strip()) for word in re.split(r"[、，,|\s]+", source) if word.strip())
             try:
                 re.compile(pattern)
             except re.error as error:
-                raise ValueError(f"规则「{item.get('pattern')}」写法不对：{error}") from None
-            rules.append({"id": item.get("id") or new_id("rule"), "pattern": pattern, "reason": reason,
-                          "enabled": bool(item.get("enabled", True)), "words": item.get("words") or str(item.get("pattern", ""))})
+                raise ValueError(f"规则「{source}」写法不对：{error}") from None
+            rules.append({"id": item.get("id") or new_id("rule"), "source": source, "regex": regex, "pattern": pattern,
+                          "reason": reason, "enabled": bool(item.get("enabled", True))})
         self.update(lambda data: data.__setitem__("wording", {"disabled": [item for item in disabled if item in builtin], "custom": rules}))
 
     def wording_rules(self):

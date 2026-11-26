@@ -1,21 +1,18 @@
 """Recognise a pasted key, read a service's model list, and check that a configured service answers.
 
 Paste handling: the text may be a bare key, an address and a key, environment lines or a whole curl command. The
-service is named by, in order: an address or name in the text, a key format only one service issues, or, for plain
-"sk-" keys, by asking each likely service for its model list with that key and keeping the one that accepts it.
+service is named by an address or name in the text, or by a key format only one service issues. Plain "sk-" keys are
+used by several services; the person picks which one, and only that service's address is ever sent the key (trying
+each service in turn would hand the key to companies it was not issued by).
 """
 
-from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import json
 import os
 import re
-import shutil
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from . import catalog
+from . import catalog, environment
 
 TIMEOUT = 15
 KEY = re.compile(
@@ -44,40 +41,38 @@ def parse(text):
 
 
 def detect(text):
-    """Which presets fit the paste, best first, and why. Network probing is left to probe()."""
+    """Which presets fit the paste, best first, and why. Never contacts any service.
+
+    The reply names the key only by its hint; the page keeps the pasted text and sends it back with the next request."""
     key, url, model = parse(text)
     rest = text.replace(key, "") if key else text
     named = [item for item in catalog.PRESETS if item["hint"] and (re.search(item["hint"], url, re.I) or re.search(item["hint"], rest, re.I))]
     if named:
         return {"key": key, "base": url or named[0]["base"], "model": model, "presets": [named[0]["id"]],
-                "by": "接口地址" if url else "粘贴内容里的名称", "probe": False}
+                "by": "接口地址" if url else "粘贴内容里的名称", "choose": False}
     if key:
         exact = [item["id"] for item in catalog.PRESETS if item.get("key") and re.fullmatch(item["key"], key)]
         if exact:
-            return {"key": key, "base": url, "model": model, "presets": exact, "by": "Key 格式", "probe": False}
+            return {"key": key, "base": url, "model": model, "presets": exact, "by": "Key 格式", "choose": False}
         if key.startswith("sk-"):
-            return {"key": key, "base": url, "model": model, "presets": list(catalog.SHARED_KEY_PRESETS), "by": "试连", "probe": True}
+            return {"key": key, "base": url, "model": model, "presets": list(catalog.SHARED_KEY_PRESETS),
+                    "by": "这种 sk- 开头的 Key 好几家都在用，请选是哪家", "choose": True}
     if url:
-        return {"key": key, "base": url, "model": model, "presets": ["custom"], "by": "接口地址", "probe": False}
-    return {"key": key, "base": "", "model": model, "presets": [], "by": "", "probe": False}
+        return {"key": key, "base": url, "model": model, "presets": ["custom"], "by": "接口地址", "choose": False}
+    return {"key": key, "base": "", "model": model, "presets": [], "by": "", "choose": False}
 
 
-def probe(key, preset_ids):
-    """Presets among preset_ids whose model list accepts this key."""
-    def accepts(preset_id):
-        preset = catalog.PRESET_BY_ID[preset_id]
-        try:
-            list_models(preset["kind"], preset["base"], key)
-            return True
-        except ValueError:
-            return False
-
-    with ThreadPoolExecutor(max_workers=len(preset_ids) or 1) as pool:
-        results = list(pool.map(accepts, preset_ids))
-    return [preset_id for preset_id, ok in zip(preset_ids, results) if ok]
+def redact(text, key):
+    """Error text from a service with the key (and any long run of it) cut out."""
+    text = str(text)
+    if key:
+        text = text.replace(key, "（已隐藏的 Key）")
+        if len(key) > 12:
+            text = re.sub(re.escape(key[:8]) + r"[\w.*-]*", "（已隐藏的 Key）", text)
+    return text
 
 
-def request(url, headers=None, data=None, timeout=TIMEOUT):
+def request(url, headers=None, data=None, timeout=TIMEOUT, secret=""):
     body = json.dumps(data).encode() if data is not None else None
     request_ = Request(url, data=body, headers={"User-Agent": "VideoWorkbench", **(headers or {}),
                                                 **({"Content-Type": "application/json"} if body else {})})
@@ -90,11 +85,11 @@ def request(url, headers=None, data=None, timeout=TIMEOUT):
             raise ValueError("服务拒绝了这个 Key（没有权限或已失效）。") from None
         if error.code == 404:
             raise ValueError("这个接口地址找不到模型列表，请检查地址是否以 /v1 之类结尾。") from None
-        raise ValueError(f"服务返回错误 {error.code}：{detail}") from None
+        raise ValueError(redact(f"服务返回错误 {error.code}：{detail}", secret)) from None
     except URLError as error:
-        raise ValueError(f"连不上这个地址：{error.reason}") from None
+        raise ValueError(redact(f"连不上这个地址：{error.reason}", secret)) from None
     except (TimeoutError, OSError) as error:
-        raise ValueError(f"连接超时或失败：{error}") from None
+        raise ValueError(redact(f"连接超时或失败：{error}", secret)) from None
     except ValueError:
         raise ValueError("服务返回的内容不是 JSON，接口地址可能不对。") from None
 
@@ -102,15 +97,18 @@ def request(url, headers=None, data=None, timeout=TIMEOUT):
 def list_models(kind, base, key):
     """Model ids the service offers to this key. Raises ValueError with a sentence for the console."""
     if kind == "openai":
-        reply = request(base.rstrip("/") + "/models", {"Authorization": f"Bearer {key}"})
+        if not re.fullmatch(r"https?://[^\s]+", base or ""):
+            raise ValueError("请先填写以 http:// 或 https:// 开头的接口地址。")
+        reply = request(base.rstrip("/") + "/models", {"Authorization": f"Bearer {key}"}, secret=key)
         return sorted(item["id"] for item in reply.get("data", []) if isinstance(item, dict) and item.get("id"))
     if kind == "gemini":
-        reply = request(f"{(base or catalog.PRESET_BY_ID['gemini']['base']).rstrip('/')}/v1beta/models?pageSize=200&key={quote(key)}")
+        reply = request(f"{(base or catalog.PRESET_BY_ID['gemini']['base']).rstrip('/')}/v1beta/models?pageSize=200",
+                        {"x-goog-api-key": key}, secret=key)
         return sorted(item["name"].removeprefix("models/") for item in reply.get("models", [])
                       if "generateContent" in item.get("supportedGenerationMethods", []))
     if kind == "anthropic":
         reply = request((base or catalog.PRESET_BY_ID["anthropic"]["base"]).rstrip("/") + "/v1/models?limit=100",
-                        {"x-api-key": key, "anthropic-version": "2023-06-01"})
+                        {"x-api-key": key, "anthropic-version": "2023-06-01"}, secret=key)
         return [item["id"] for item in reply.get("data", [])]
     if kind == "minimax":
         return ["speech-2.8-hd"]
@@ -137,16 +135,13 @@ def guess_caps(kind, model):
 def test(provider, key):
     """One sentence on whether the service is usable now."""
     kind = provider["kind"]
-    if kind in ("codex_cli", "claude_cli"):
-        names = ("codex.exe", "codex.cmd", "codex") if kind == "codex_cli" else ("claude.exe", "claude")
-        found = next((shutil.which(name) for name in names if shutil.which(name)), None)
-        if not found:
-            raise ValueError(f"这台电脑上找不到 {catalog.KINDS[kind]['name']} 命令行，请先安装并登录。")
-        return f"找到了 {found}。登录状态在第一次生成时检查。"
-    if kind == "edge":
-        if importlib.util.find_spec("edge_tts") is None:
-            raise ValueError("缺少 edge-tts 组件，请重新运行安装。")
-        return "Edge 在线语音组件已安装，生成时需要联网。"
+    if kind in environment.FOR_PROVIDER.values() or kind in environment.FOR_PROVIDER:
+        component = environment.FOR_PROVIDER[kind]
+        environment.require(component)
+        detail = environment.check(environment.BY_ID[component])[1]
+        if kind == "edge":
+            return "Edge 在线语音组件已安装，生成时需要联网。"
+        return f"找到了 {detail}。还没登录的话，到「运行环境」点「登录」。"
     if kind == "windows":
         if os.name != "nt":
             raise ValueError("Windows 语音只能在 Windows 上用。")
@@ -155,7 +150,10 @@ def test(provider, key):
         raise ValueError("还没有填 API Key。")
     if kind == "minimax":
         from .. import minimax_voice
-        minimax_voice.synthesize("测试", key)
+        try:
+            minimax_voice.synthesize("测试", key)
+        except ValueError as error:
+            raise ValueError(redact(error, key)) from None
         return "试配了两个字，MiniMax 配音可以用。"
     models = list_models(kind, provider.get("base", ""), key)
     chosen = provider.get("model")

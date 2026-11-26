@@ -14,10 +14,11 @@ import re
 import secrets
 import subprocess
 import sys
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from .. import pipeline as p
-from . import catalog, providers
+from . import catalog, environment, providers
+from .jobs import Jobs
 from .keystore import default_store, hint
 from .settings import Settings
 
@@ -29,8 +30,9 @@ VERSION = "0.1"
 class Console:
     """Everything a request handler needs; one per running server."""
 
-    def __init__(self, settings, *, legacy=None):
+    def __init__(self, settings, *, legacy=None, jobs=None):
         self.settings = settings
+        self.jobs = jobs or Jobs()
         self.token = secrets.token_urlsafe(24)
         self.legacy = legacy or open_legacy
         self.port = 0
@@ -38,7 +40,16 @@ class Console:
     def state(self):
         data = self.settings.public()
         data["env"] = {"version": VERSION, "windows": os.name == "nt", "data_home": str(p.DATA_HOME)}
+        data["components"] = environment.status()
+        data["installing"] = {job.result_hint: job.id for job in self.jobs.running("install") if getattr(job, "result_hint", "")}
         return data
+
+    def pasted_key(self, body):
+        """The key for an add-service request: typed into the key box, else taken from the pasted text again.
+
+        The browser never gets the key back from the server; it sends the paste it already has."""
+        key = str(body.get("key") or "").strip()
+        return key or providers.parse(body.get("paste", ""))[0]
 
     # ---------- API ----------
     def handle(self, method, path, body):
@@ -52,14 +63,11 @@ class Console:
             return self.state()
         if route == ("POST", "providers", "detect"):
             found = providers.detect(body.get("text", ""))
-            if found["probe"] and found["key"]:
-                accepted = providers.probe(found["key"], found["presets"])
-                found["presets"] = accepted or found["presets"]
-                found["by"] = "试连" if accepted else "Key 格式（试连都没通过，请手动选）"
-            found["key_hint"] = hint(found["key"])
+            key = found.pop("key")
+            found["key_found"], found["key_hint"] = bool(key), hint(key)
             return found
         if route == ("POST", "providers", "models"):
-            kind, base, key = body.get("kind"), body.get("base", ""), body.get("key", "")
+            kind, base, key = body.get("kind"), body.get("base", ""), self.pasted_key(body)
             if body.get("provider"):
                 provider = self.provider(body["provider"])
                 kind, base = provider["kind"], base or provider.get("base", "")
@@ -69,7 +77,7 @@ class Console:
             models = providers.list_models(kind, base, key)
             return {"models": [{"id": model, "caps": providers.guess_caps(kind, model)} for model in models]}
         if route == ("POST", "providers"):
-            provider_id = s.add_provider(body.get("entry") or {}, body.get("key", ""))
+            provider_id = s.add_provider(body.get("entry") or {}, self.pasted_key(body))
             return {"id": provider_id, **self.state()}
         if len(parts) == 2 and parts[0] == "providers" and method in ("PATCH", "DELETE"):
             if method == "PATCH":
@@ -107,6 +115,28 @@ class Console:
         if route == ("POST", "import"):
             s.import_(body.get("data"))
             return self.state()
+        if route == ("GET", "environment"):
+            return {"components": environment.status()}
+        if len(parts) == 3 and parts[0] == "environment" and method == "POST" and parts[2] in ("install", "login"):
+            component = parts[1]
+            if component not in environment.BY_ID:
+                raise ValueError("没有这个组件。")
+            if parts[2] == "login":
+                return {"message": environment.open_login(component)}
+            running = [job for job in self.jobs.running("install") if job.result_hint == component]
+            if running:
+                return {"job": running[0].id}
+            job = self.jobs.start("install", "安装" + environment.BY_ID[component]["name"],
+                                  lambda job: environment.install(component, job))
+            job.result_hint = component
+            return {"job": job.id}
+        if route == ("GET", "jobs"):
+            return {"jobs": self.jobs.recent()}
+        if len(parts) == 2 and parts[0] == "jobs" and method == "GET":
+            return self.jobs.get(parts[1]).view(int(body.get("since", 0)))
+        if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel" and method == "POST":
+            self.jobs.get(parts[1]).cancelled.set()
+            return {"message": "已请求取消。"}
         if route == ("POST", "legacy"):
             self.legacy()
             return {"message": "原工作台正在打开。"}
@@ -172,9 +202,10 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, method):
         if not self.allowed_host():
             return self.send_json(HTTPStatus.FORBIDDEN, {"error": "只接受本机访问。"})
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
         if path.startswith("/api/"):
-            return self.api(method, path)
+            return self.api(method, path, dict(parse_qsl(url.query)))
         if method != "GET":
             return self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支持这个操作。"})
         if path in ("/", "/index.html"):
@@ -190,10 +221,10 @@ class Handler(BaseHTTPRequestHandler):
             kind += "; charset=utf-8"
         self.send(HTTPStatus.OK, target.read_bytes(), kind)
 
-    def api(self, method, path):
+    def api(self, method, path, query=None):
         if not secrets.compare_digest(self.headers.get("X-WB-Token", ""), self.console.token):
             return self.send_json(HTTPStatus.FORBIDDEN, {"error": "页面已过期，请刷新。"})
-        body = {}
+        body = dict(query or {})
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
             return self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "内容太大。"})
@@ -208,6 +239,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.OK, self.console.handle(method, path, body))
         except LookupError:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "没有这个接口。"})
+        except environment.MissingComponent as error:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "fix": error.component})
         except ValueError as error:
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
         except Exception as error:  # noqa: BLE001 - the console shows a sentence instead of a dropped connection
@@ -226,4 +259,5 @@ def make_server(console, port=0):
 
 
 def default_console():
-    return Console(Settings(p.STATE / "console.json", default_store(p.STATE)))
+    environment.use_installed()
+    return Console(Settings(p.STATE / "console.json", default_store(p.STATE)), jobs=Jobs(p.STATE / "jobs.json"))
