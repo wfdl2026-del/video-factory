@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from . import options, pipeline as p, segments, shot_labels
 
 
-VERSION = 3
+VERSION = 4
 MAX_SAMPLES = 24
 MIN_STEP_MS = 700
 COLUMNS = 6
@@ -167,13 +167,16 @@ def normalize(raw, times, step, start, end):
         if finish - begin < 300:
             continue
         action = " ".join(item["action"].split())[:12]
-        if found and found[-1]["end_ms"] == begin and (found[-1]["phase"], found[-1]["action"]) == (item["phase"], action):
-            # The same action carrying on (often split where the framing changed) is one segment, not two
-            # shots that would read as a repeat. Its best moment stays the first one the model named.
+        subject = " ".join(item["subject"].split())[:16]
+        if (found and found[-1]["end_ms"] == begin
+                and (found[-1]["phase"], found[-1]["action"], found[-1]["subject"]) == (item["phase"], action, subject)):
+            # The same action on the same subject carrying on (often split where the framing changed) is one
+            # segment, not two shots that would read as a repeat. Its best moment stays the first one named.
+            # A new subject (potatoes, then carrots) stays its own segment.
             found[-1]["end_ms"] = finish
             continue
         found.append({"phase": item["phase"], "action": action,
-                      "subject": " ".join(item["subject"].split())[:16],
+                      "subject": subject,
                       "description": " ".join(item["description"].split())[:120],
                       "start_ms": begin, "end_ms": finish, "key_ms": min(max(key, begin), finish)})
     return found
@@ -195,8 +198,10 @@ def segment_source(binary, source, start, end, scratch):
     return found
 
 
-def find(project, progress):
-    """Candidate shots C01… across all footage, each with its source range and best moment."""
+def find(project, progress, skipped=None):
+    """Candidate shots C01… across all footage, each with its source range and best moment.
+
+    skipped, when given, collects the segments left out (unusable or too short) for the selection record."""
     footage = sources(project)
     if not footage:
         return {}, None
@@ -217,6 +222,10 @@ def find(project, progress):
         for piece, following in zip(pieces, pieces[1:] + [None]):
             # Unusable stretches stay in the list so no shot runs on into them.
             if piece["phase"] not in USABLE or piece["end_ms"] - piece["start_ms"] < 600:
+                if skipped is not None:
+                    skipped.append({**piece, "source": source,
+                                    "why": "看不清（模糊、遮挡、晃动或转场）" if piece["phase"] not in USABLE
+                                    else "太短，不到 0.6 秒"})
                 continue
             candidates[f"C{len(candidates) + 1:02d}"] = {
                 **piece, "source": source, "range_start_ms": start, "range_end_ms": end,

@@ -155,6 +155,7 @@ def detail(identifier, record):
     out["assets"] = [{"path": item["path"], "name": item["name"], "seconds": item["seconds"]}
                      for item in record.get("assets", []) if not item.get("quick_cut")]
     out["shortage"] = record.get("quick_shortage")
+    out["selection"] = record.get("quick_selection")
     result = quick_video.existing_result(record)
     if result:
         folder = Path(result["video"]).parent
@@ -166,6 +167,7 @@ def detail(identifier, record):
         out["result"] = {
             "video": result["video"], "title": result["title"], "duration": result["duration"], "voice": result["voice"],
             "missing": result["missing"], "plan": result.get("plan", []), "checklist": result.get("checklist", []),
+            "selection": result.get("selection"),
             "unclear": shot_list.unclear(result.get("checklist") or []), "summary": shot_list.summary(result.get("checklist") or []),
             "publish": result.get("publish"), "publish_error": result.get("publish_error", ""),
             "wording": result.get("wording", []), "services": result.get("services", []), "folder": str(folder),
@@ -305,10 +307,19 @@ def generate(settings, identifier, job):
             job.progress(note, 5 + (done or 0) * 9)
         try:
             result, _ = quick_video.make(project, topic, progress)
-        except quick_video.Shortage as error:
-            # Kept on the project so the footage step shows what to film next, not only the job bar.
-            change(identifier, lambda record: record.__setitem__("quick_shortage", {"note": str(error), "at": time.time()}))
-            raise ValueError("素材还不够做成一条完整的短片，要补拍的画面已列在「放素材」里。") from error
+        except quick_video.PlanError as error:
+            # Kept on the project so the footage step shows what to film next and why each clip was or was not
+            # used, not only the job bar.
+            short = isinstance(error, quick_video.Shortage)
+
+            def keep(record):
+                record["quick_selection"] = error.selection
+                if short:
+                    record["quick_shortage"] = {"note": str(error), "at": time.time()}
+            change(identifier, keep)
+            if short:
+                raise ValueError("素材还不够做成一条完整的短片，要补拍的画面和每段素材的选片情况已列在「放素材」里。") from error
+            raise
     return finish(identifier, project, result, router)
 
 
@@ -347,6 +358,7 @@ def finish(identifier, project, result, router):
         record.update({key: project[key] for key in ("rows", "title", "voice_provider") if key in project})
         record.update(quick_result=result, quick_delivery={}, web_exported="")
         record.pop("quick_shortage", None)
+        record.pop("quick_selection", None)
     change(identifier, update)
     return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
 

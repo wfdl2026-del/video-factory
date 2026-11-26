@@ -78,6 +78,23 @@ def show(result, prepared):
     print(f"联络表：{sheet}")
 
 
+def show_selection(selection):
+    """Every segment per clip and what became of it, then each try and why it was sent back."""
+    if not selection:
+        return
+    print("\n—— 选片记录 ——")
+    for source in selection["sources"]:
+        print(f"[{source['name']}]" + ("" if source["shots"] else " 没有切出能用的片段"))
+        for row in source["shots"]:
+            print(f"  {row['id'] or '--'} {row['start_ms'] / 1000:.1f}–{row['end_ms'] / 1000:.1f}s {row['phase']}·{row['action']}"
+                  f"（{row['subject']}，{row['picture'] or '-'}）→ {row['status']}：{row['why']}")
+    for number, attempt in enumerate(selection["attempts"], 1):
+        print(f"第 {number} 版 {' → '.join(attempt['shots']) or '空'}  step={attempt['steps']}  "
+              f"最终结果={attempt['finals']}  物品={attempt.get('items')}  主题步骤={attempt.get('topic_steps')}  "
+              f"无关={attempt['unrelated']}")
+        print(f"   {attempt['problem'] or '通过'}")
+
+
 def pair(value):
     number, _, text = value.partition("=")
     if not number.isdecimal() or not text:
@@ -108,8 +125,14 @@ def main():
         result = {key: value for key, value in record.items() if key != "beats"}
         print(f"沿用 {args.earlier}")
     else:
-        result, prepared = quick_video.make(project, args.topic, progress)
+        try:
+            result, prepared = quick_video.make(project, args.topic, progress)
+        except quick_video.PlanError as error:
+            print(f"\n没有出片：{error}")
+            show_selection(error.selection)
+            sys.exit(3)
         show(result, prepared)
+        show_selection(result.get("selection"))
     if args.line or args.shot or args.drop:
         edits = [{"shot": item["shot"], "line": item["line"]} for item in result["plan"]]
         for number, text in args.line:

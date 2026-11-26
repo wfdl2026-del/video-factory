@@ -102,6 +102,19 @@ function shortageCard() {
     <p class="small muted">补拍后放进来，再点「生成视频」。</p></div></div>`;
 }
 
+/* per source clip, every segment found in it and why it was or was not used; the tries that were sent back */
+const SEL_BADGE = { 用上: "ok", 选了: "info", 判为无关: "bad", 同一画面: "warn", 没用上: "", 没切出: "" };
+function selectionCard(sel, open) {
+  if (!sel || !sel.sources) return "";
+  const sec = ms => (ms / 1000).toFixed(1);
+  const src = sel.sources.map(s => `<div class="cov" style="align-items:flex-start"><span class="badge info" title="${esc(s.name)}" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</span><div class="stack" style="gap:4px">
+    ${s.shots.length ? s.shots.map(x => `<p class="small">${badge(SEL_BADGE[x.status] || "", x.status)} <span class="mono muted">${sec(x.start_ms)}–${sec(x.end_ms)}s</span> ${esc(x.id ? x.id + "「" + x.action + "」" : x.action)} <span class="muted">· ${esc(x.phase)} · ${esc(x.subject)}</span><br><span class="why">${esc(x.why)}</span></p>`).join("")
+      : `<p class="small" style="color:var(--warn)">这段原片没有切出能用的片段</p>`}</div></div>`).join("");
+  const tries = (sel.attempts || []).map((a, i) => `<p class="small"><b>第 ${i + 1} 版</b> ${esc(a.shots.join(" → ") || "没有排镜头")}${a.problem ? `<br><span class="why">${esc(a.problem)}</span>` : `<span class="muted">（通过）</span>`}</p>`).join("");
+  return `<details class="card" ${open ? "open" : ""}><summary class="hd" style="cursor:pointer"><h2>选片记录</h2><span class="small muted">每段素材切出了哪些片段、为什么用或没用</span></summary>${src}
+    ${tries ? `<div class="bd stack" style="gap:6px">${tries}</div>` : ""}</details>`;
+}
+
 /* step 2 */
 function stepFootage() {
   const d = SV.data, total = d.assets.reduce((a, c) => a + c.seconds, 0);
@@ -111,6 +124,7 @@ function stepFootage() {
     <div class="row"><button class="btn sm" data-sv-pick>${I("folder-open")}从电脑里选（不复制，直接用原文件）</button></div>
     ${up}
     ${shortageCard()}
+    ${d.result ? "" : selectionCard(d.selection, true)}
     ${d.assets.length ? `<div class="card"><div class="hd"><h2>已放入 ${d.assets.length} 段</h2><span class="small muted">共 ${Math.round(total)} 秒</span></div><div class="bd"><div class="clips">${d.assets.map(a => `<div class="clip"><div class="th"><img src="${esc(a.thumb)}" alt="" loading="lazy"></div><div class="mt"><span title="${esc(a.path)}">${esc(a.name)}</span><span class="mono muted">${a.seconds.toFixed(1)}s</span></div><button class="x" data-sv-rm="${esc(a.path)}" aria-label="移除">${I("x")}</button></div>`).join("")}</div></div></div>` : ""}
   </div>
   <div class="card"><div class="hd"><h2>生成</h2></div><div class="bd stack">
@@ -141,7 +155,7 @@ function uploadFiles(files) {
 /* step 3 */
 function stepResult() {
   const d = SV.data, r = d.result;
-  if (!r) return shortageCard() || `<div class="card"><div class="bd"><p class="muted">还没生成。先在「放素材」里点「生成视频」。</p></div></div>`;
+  if (!r) return (shortageCard() + selectionCard(d.selection, false)) || `<div class="card"><div class="bd"><p class="muted">还没生成。先在「放素材」里点「生成视频」。</p></div></div>`;
   const cand = Object.fromEntries(r.candidates.map(c => [c.id, c]));
   const dirty = SV.beats.length !== r.plan.length || SV.beats.some((b, i) => b.line !== b.o || b.shot !== b.os || (r.plan[i] && r.plan[i].shot !== b.shot));
   const cov = r.checklist.map(i => { const k = i.status === "拍到" ? "ok" : i.status === "没拍到" ? "bad" : "warn";
@@ -162,6 +176,7 @@ function stepResult() {
       <div class="card"><div class="hd"><div class="t"><h2>旁白和镜头</h2><span class="small muted">没改的句子沿用原来的配音和画面</span></div></div>${beats}</div>
       ${dirty ? `<div class="changed"><span>${I("pencil")} 有修改</span><div class="actions"><button class="btn sm" data-sv-undo>撤销</button><button class="btn primary sm" data-sv-remake>${I("refresh-cw")}按修改重新生成</button></div></div>`
         : `<div class="row" style="justify-content:flex-end"><button class="btn primary" data-sv-step="4">满意了，准备发布 ${I("arrow-right")}</button></div>`}
+      ${selectionCard(r.selection, false)}
       ${services ? `<div class="card"><div class="hd"><h2>这次用到的服务</h2><button class="btn ghost sm" data-go="models">${I("settings-2")}模型与服务</button></div>${services}</div>` : ""}
     </div></div>`;
 }
