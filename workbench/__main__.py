@@ -959,7 +959,7 @@ class Workbench:
 
     def show_reshoot(self):
         result = quick_video.existing_result(self.project)
-        if result and result["missing"]:
+        if result and quick_video.needs_reshoot(result):
             quick_windows.ReshootWindow(self, result)
 
     def open_beat_editor(self):

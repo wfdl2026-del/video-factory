@@ -228,10 +228,12 @@ class ReshootWindow:
         self.top = window(app, "补拍清单", "620x480")
         panel = app.panel(self.top)
         panel.pack(fill="both", expand=True, padx=10, pady=10)
-        lines = [f"补拍：{result['title']}", "", result["missing"]]
-        for item in result.get("checklist") or []:
-            if item["shot"] and item["note"]:
-                lines.append(f"清单第 {item['number']} 条拍到了，但{item['note']}")
+        lines = [f"补拍：{result['title']}", ""]
+        if result["missing"]:
+            lines.append(result["missing"])
+        unclear = shot_list.unclear(result.get("checklist") or [])
+        if unclear:
+            lines += ["", "拍到了但不够清楚，最好重拍："] + [f"- {line}" for line in unclear]
         lines += ["", "拍完导入素材，再点「生成视频」。"]
         content = "\n".join(lines)
         text = tk.Text(panel, wrap="word", height=16, font=("Microsoft YaHei UI", 10), relief="flat",

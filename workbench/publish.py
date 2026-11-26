@@ -12,7 +12,7 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 
-from . import pipeline as p, shot_labels, wording
+from . import pipeline as p, shot_labels, shot_list, wording
 
 
 WIDTH, HEIGHT = 1080, 1920
@@ -222,6 +222,9 @@ def export(result, parent):
             lines += ["", "发布前请改写这些疑似违规说法："] + [f"- {item}" for item in result["wording"]]
         if result.get("missing"):
             lines += ["", "补拍建议：" + result["missing"]]
+        unclear = shot_list.unclear(result.get("checklist") or [])
+        if unclear:
+            lines += ["", "拍到了但不够清楚，最好重拍："] + [f"- {line}" for line in unclear]
         (stage / "发布文案.txt").write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
         stage.rename(target)
     return target

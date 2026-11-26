@@ -64,9 +64,10 @@ PLAN_PROMPT = """为用户剪一条 20 到 30 秒的中文竖屏实拍短视频�
 8. evidence 写这段画面里确实看到了什么。title 是简短中文标题。
 9. 主题的一部分缺画面时，用现有画面写能成立的版本，missing 用一句话写明要补拍什么；素材齐全时 missing 留空。
    主题与画面基本无关时返回空 beats，missing 说明需要什么素材。
-10. 数据里有 checklist 时，它是员工拍摄前拿到的拍摄清单，covered_by 是拍到这一条的片段。
-   在不违反以上规则的前提下，优先用这些片段、按清单顺序讲；清单没拍到的部分不要假装有画面。
-   清单里没拍到的条目工作台会单独列出，missing 只写清单之外还缺的画面。"""
+10. 数据里有 checklist 时，它是员工拍摄前拿到的拍摄清单，covered_by 是最接近这一条的片段，
+   status 是核对结果（拍到、不够清楚、没拍到），note 说明差在哪里。
+   在不违反以上规则的前提下，优先用这些片段、按清单顺序讲；旁白按片段实际画面写，不够清楚的条目只写看得见的部分，
+   没拍到的部分不要假装有画面。清单里没拍到和不够清楚的条目工作台会单独列出，missing 只写清单之外还缺的画面，不缺时留空，不要写“没有缺口”之类的话。"""
 
 
 def placement(item, first):
@@ -119,7 +120,8 @@ def plan_data(topic, candidates, alike, checked=None):
     } for identifier, item in candidates.items()]}
     if checked:
         data["checklist"] = [{"number": item["number"], "role": item["role"], "what": item["what"],
-                              "covered_by": item["shot"]} for item in checked]
+                              "covered_by": item["shot"], "status": shot_list.status(item),
+                              "note": item.get("note", "")} for item in checked]
     return data
 
 
@@ -193,6 +195,15 @@ def check_beats(beats, candidates, slack=1):
         raise ValueError("最后一段是准备画面，结尾请落在动作的结果上；没有结果画面就停在最后一个动作，并在 missing 里写明补拍什么。")
 
 
+def no_gap(note):
+    """The model sometimes says "nothing missing" in words instead of leaving the note empty."""
+    plain = re.sub(r"[\s。.，,！!-]", "", note)
+    return not plain or bool(re.fullmatch(
+        r"(清单(之外|以外|外)?|除清单外|此外|另外)?(素材)?(已经|已)?(齐全|完整|够用)?(，)?"
+        r"(没有|无|暂无|不缺|无需|不需要)(明显|其他|额外|别的|另外)?(的)?(缺口|缺少|缺的画面|缺少的画面|要补拍的(画面)?|补拍|需要补拍(的画面)?)?",
+        plain))
+
+
 def result_gap(beats, candidates, missing, shown):
     """Name the result shot to reshoot when the cut never clearly shows one."""
     if missing or (shown and candidates[beats[-1]["shot"]]["phase"] == "结果"):
@@ -232,7 +243,7 @@ def choose(project, topic, progress):
             result = json.loads(shot_labels.ask(binary, folder, schema, prompt + correction, picture))
             beats = result["beats"]
             missing = result["missing"].strip()[:240]
-            if re.fullmatch(r"[空无没有不需要无需补拍。.\s-]*", missing):
+            if no_gap(missing):
                 missing = ""
             if not beats:
                 raise ValueError(missing or "素材里缺少这个主题的画面，请再补几段相关实拍。")
@@ -441,6 +452,11 @@ def remake(project, result, edits, progress):
     return render(project, result.get("topic") or project.get("quick_topic", ""), result["title"], beats, base,
                   candidates, progress, checked=result.get("checklist", []), thumbs=thumbs,
                   previous_folder=Path(result["video"]).parent)
+
+
+def needs_reshoot(result):
+    """Something is missing, or a shot-list item was filmed but not clearly enough."""
+    return bool(result.get("missing") or shot_list.unclear(result.get("checklist") or []))
 
 
 def existing_result(project):

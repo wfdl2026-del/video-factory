@@ -214,7 +214,7 @@ class QuickHome:
                 missing = missing[:56] + "…（点「补拍清单」看全部）"
             warned = f"有 {len(result['wording'])} 处疑似违规说法，导出前会提示。" if result.get("wording") else ""
             self.result_note.set("\n".join(item for item in (headline, checked, missing, warned) if item))
-            if result["missing"]:
+            if quick_video.needs_reshoot(result):
                 self.reshoot.pack(fill="x", pady=(0, 6), before=self.more)
             else:
                 self.reshoot.pack_forget()

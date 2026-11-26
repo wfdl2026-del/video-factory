@@ -62,7 +62,9 @@ def show(result, prepared):
         print(f"   旁白：{beat['line']}\n   依据：{beat['evidence']}")
     print(f"补拍提示：{result['missing'] or '无'}")
     for item in result.get("checklist") or []:
-        print(f"清单 {item['number']}【{item['role']}】{item['what']} → {item['shot'] or '没拍到'} {item['note']}")
+        print(f"清单 {item['number']}【{item['role']}】{item['what']} → {shot_list.status(item)} {item['shot']} {item['note']}")
+    if result.get("checklist"):
+        print(shot_list.summary(result["checklist"]))
     copy = result.get("publish")
     if copy:
         print(f"封面标题：{copy['cover_title']}")
