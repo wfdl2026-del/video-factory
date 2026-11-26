@@ -65,7 +65,7 @@ class ShotListWindow:
         app.label(panel, "照着清单拍，拍完导入素材再点「生成视频」。" if current else
                   "清单是按上面的主题写的。主题已改，生成视频时不会对照这份清单，可以重新生成。",
                   size=9, color="#516661" if current else WARN, wraplength=560, justify="left").pack(fill="x", pady=6)
-        text = tk.Text(panel, wrap="word", height=22, font=("Microsoft YaHei UI", 10), relief="flat",
+        text = tk.Text(panel, wrap="char", height=22, font=("Microsoft YaHei UI", 10), relief="flat",
                        background="#f7faf8", padx=10, pady=8)
         text.insert("1.0", shot_list.text(listing))
         text.configure(state="disabled")
@@ -158,7 +158,7 @@ class BeatEditor:
             limit = quick_video.shot_budget(self.candidates, row["shot"], index == 0)
             tk.Label(box, text=f"第 {index + 1} 句 · {item['phase']}·{item['action']} · 这个镜头约够读 {limit} 字",
                      bg="#ffffff", anchor="w", font=("Microsoft YaHei UI", 9, "bold")).grid(row=0, column=1, sticky="w")
-            text = tk.Text(box, height=3, width=52, wrap="word", font=("Microsoft YaHei UI", 11),
+            text = tk.Text(box, height=3, width=52, wrap="char", font=("Microsoft YaHei UI", 11),
                            relief="flat", background="#f7faf8", padx=6, pady=4)
             text.insert("1.0", row["line"])
             text.grid(row=1, column=1, sticky="ew", pady=4)
@@ -236,7 +236,7 @@ class ReshootWindow:
             lines += ["", "拍到了但不够清楚，最好重拍："] + [f"- {line}" for line in unclear]
         lines += ["", "拍完导入素材，再点「生成视频」。"]
         content = "\n".join(lines)
-        text = tk.Text(panel, wrap="word", height=16, font=("Microsoft YaHei UI", 10), relief="flat",
+        text = tk.Text(panel, wrap="char", height=16, font=("Microsoft YaHei UI", 10), relief="flat",
                        background="#f7faf8", padx=10, pady=8)
         text.insert("1.0", content)
         text.configure(state="disabled")
@@ -271,7 +271,7 @@ class PublishWindow:
         for name in publish.PLATFORMS:
             page = tk.Frame(tabs, bg="#ffffff", padx=8, pady=8)
             tabs.add(page, text=name)
-            text = tk.Text(page, wrap="word", height=14, font=("Microsoft YaHei UI", 10), relief="flat",
+            text = tk.Text(page, wrap="char", height=14, font=("Microsoft YaHei UI", 10), relief="flat",
                            background="#f7faf8", padx=8, pady=6)
             text.insert("1.0", publish.platform_text(name, copy["platforms"][name]))
             text.pack(fill="both", expand=True)
