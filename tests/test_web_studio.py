@@ -265,7 +265,7 @@ class ProjectApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         folder = Path(tempfile.mkdtemp(dir=HOME))
-        cls.console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")), legacy=lambda: None)
+        cls.console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")))
         cls.server = make_server(cls.console)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.console.port}"

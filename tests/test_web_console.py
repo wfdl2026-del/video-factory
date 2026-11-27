@@ -212,8 +212,7 @@ class ConsoleApi(unittest.TestCase):
         cls.fake, cls.fake_base = serve(FakeModels)
         cls.decoy, cls.decoy_base = serve(Decoy)
         folder = Path(tempfile.mkdtemp(dir=HOME))
-        cls.opened = []
-        cls.console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")), legacy=lambda: cls.opened.append(1))
+        cls.console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")))
         cls.server = make_server(cls.console)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.console.port}"
@@ -339,9 +338,9 @@ class ConsoleApi(unittest.TestCase):
         self.assertIn("之间", reply["error"])
         self.assertEqual(self.call("GET", "nothing")[0], 404)
 
-    def test_open_legacy(self):
-        self.assertEqual(self.call("POST", "legacy")[0], 200)
-        self.assertEqual(self.opened, [1])
+    def test_the_old_workbench_is_not_opened_from_here(self):
+        # Everything it did is in the console now; the endpoint that launched it is gone.
+        self.assertEqual(self.call("POST", "legacy")[0], 404)
 
 
 if __name__ == "__main__":

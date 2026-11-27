@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 
 from . import delivery, pipeline as p, segments
 
@@ -74,6 +76,58 @@ def finalize(draft, approval, copy_records):
         p.atomic_json(path.parent / "审核稿.json", script)
         p.atomic_json(path.parent / "制作清单.json", manifest)
         p.atomic_json(path, record)
+        return record
+
+
+def result_paths(folder, title):
+    """Where a web-made video's final record and its frozen MP4 go: inside its own run folder."""
+    directory = Path(folder) / "成片" / "定稿"
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title).strip(" .")[:55] or "短视频"
+    return directory / RECORD, directory / f"{safe}-{Path(folder).name.rsplit('-', 1)[-1]}.mp4"
+
+
+def finalize_result(folder, title, video, approval, copy_records, signature):
+    """Freeze an approved web video: a copy of the MP4 that will be delivered, its production list, the checked
+    script with its evidence, and one use per shot for the footage counts. Idempotent for the same version."""
+    path, frozen = result_paths(folder, title)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((Path(folder) / "制作清单.json").read_text(encoding="utf-8-sig"))
+    if approval.get("signature") != signature or manifest.get("production", {}).get("signature") != signature:
+        raise ValueError("只有审片通过的这一版才能定稿。")
+    with delivery.upload_lock(path.parent, LOCK):
+        existing = read_path(path)
+        if existing:
+            if existing["approval"]["signature"] != signature:
+                raise ValueError("这一版已有其他内容的定稿，请重新生成后再定稿。")
+            return existing
+        shutil.copyfile(video, frozen)
+        lines = [{"line": i, "text": clip["text"], **({"review": clip["copy_review"]} if "copy_review" in clip else {})}
+                 for i, clip in enumerate(manifest["clips"], 1)]
+        ids = {line["review"].get("id") for line in lines if "review" in line}
+        script = {"records": [item for item in copy_records if item.get("id") in ids], "lines": lines}
+        record = {
+            "version": Path(folder).name,
+            "finalized_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "draft": {"name": title, "output": str(folder)}, "approval": approval, "export_path": str(frozen),
+            "source_video": str(video), "copy": script, "manifest": manifest, "shots": shot_usage(manifest),
+            "render_submitted": False, "export": {"sha256": p.file_hash(frozen), "bytes": frozen.stat().st_size},
+            "deliveries": {},
+        }
+        p.atomic_json(path.parent / "审核稿.json", script)
+        p.atomic_json(path.parent / "制作清单.json", manifest)
+        p.atomic_json(path, record)
+        return record
+
+
+def read_path(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def add_delivery(record_path, token, receipt):
+    with delivery.upload_lock(record_path.parent, LOCK):
+        record = read_path(record_path)
+        record["deliveries"][token] = receipt
+        p.atomic_json(record_path, record)
         return record
 
 

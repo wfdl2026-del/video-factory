@@ -21,6 +21,8 @@ SAME_TAKE_LIKENESS = 0.6
 ANY_LIKENESS = 0.85
 # Below this much narration a plan is not worth rendering, even as the fallback after three tries.
 MIN_PLAN_SECONDS = 6
+# A script a person wrote is read at its own length: never sped up or slowed down to hit a target.
+FREE_LENGTH = (0, 3600)
 
 
 def same_picture(score, same_take, phases):
@@ -793,7 +795,7 @@ def cover_frame(beats, candidates, copy=None):
     return {"path": item["source"]["path"], "ms": item["key_ms"]}
 
 
-def cut_and_voice(project, beats, candidates, progress, previous_folder):
+def cut_and_voice(project, beats, candidates, progress, previous_folder, bounds=None):
     """Cut each beat's footage and read the lines; returns p.prepare's result."""
     footage = [asset for asset in project["assets"] if not asset.get("quick_cut")]
     assets = {asset["path"]: asset for asset in footage}
@@ -805,9 +807,14 @@ def cut_and_voice(project, beats, candidates, progress, previous_folder):
         item = candidates[beat["shot"]]
         beat.update(source=source["name"], phase=item["phase"], action=item["action"],
                     cut_start_ms=start, cut_end_ms=end, key_ms=item["key_ms"])
-        rows.append({"line": beat["line"], "caption": p.format_caption(beat["line"]),
-                     "asset": clip["path"], "match_reason": beat["evidence"]})
+        row = {"line": beat["line"], "caption": p.format_caption(beat["line"]),
+               "asset": clip["path"], "match_reason": beat["evidence"]}
+        if beat.get("review"):
+            row["copy_review"] = beat["review"]
+        rows.append(row)
     project.update(assets=list(assets.values()), rows=rows)
+    if bounds:
+        return prepare_voiced(project, progress, previous_folder, bounds)
     o = options.get()
     try:
         return prepare_voiced(project, progress, previous_folder, (o.target_seconds, o.max_seconds))
@@ -818,7 +825,7 @@ def cut_and_voice(project, beats, candidates, progress, previous_folder):
 
 
 def render(project, topic, title, beats, missing, candidates, progress, *, checked=(), thumbs=None, binary=None,
-           base_missing=None, previous_folder=None, rewrite=False):
+           base_missing=None, previous_folder=None, rewrite=False, bounds=None):
     """Cut the planned beats, voice and caption them, and write the MP4 with its publish copy.
 
     A line that outlasts its picture first lets the shot run on into the same action; with rewrite (lines the
@@ -826,14 +833,14 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
     if p.voice_provider(project) == "minimax" and not minimax_voice.load_key():
         project["voice_provider"] = p.fallback_voice()
     o = options.get()
-    prepared = cut_and_voice(project, beats, candidates, progress, previous_folder)
+    prepared = cut_and_voice(project, beats, candidates, progress, previous_folder, bounds)
     if settle_holds(beats, candidates, prepared["cuts"], binary if rewrite else None, progress):
         first = prepared["folder"]
-        prepared = cut_and_voice(project, beats, candidates, progress, previous_folder)
+        prepared = cut_and_voice(project, beats, candidates, progress, previous_folder, bounds)
         shutil.rmtree(first, ignore_errors=True)
     seconds = prepared["frames"] / p.FPS
     base_missing = missing if base_missing is None else base_missing
-    if seconds < o.target_seconds - 0.5:
+    if seconds < o.target_seconds - 0.5 and not bounds:
         gap = (f"不重复的画面只够约 {seconds:.0f} 秒。想做满 {o.target_seconds} 秒，请再补拍 1–2 个和现有画面不同的步骤"
                "（同一件事的前一步或后一步，或换个机位拍核心动作的近景），每个 4 秒以上。")
         missing = " ".join(item for item in (base_missing, gap) if item)
@@ -869,7 +876,7 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
         copy = publish.write_copy(binary or shot_labels.executable(), topic, title, beats, missing)
     except (OSError, ValueError, KeyError, TypeError) as error:
         copy_error = f"各平台文案没有生成：{error}"[:200]
-    plan = [{key: beat[key] for key in ("shot", "line", "evidence", "shows") if key in beat} for beat in beats]
+    plan = [{key: beat[key] for key in ("shot", "line", "evidence", "shows", "review", "fit") if key in beat} for beat in beats]
     result = {"video": str(video), "title": title, "duration": prepared["frames"] / p.FPS,
               "signature": prepared["signature"], "voice": prepared["voice"], "missing": missing,
               "base_missing": base_missing, "topic": topic,
@@ -928,6 +935,8 @@ def remake(project, result, edits, progress):
     if not edits:
         raise ValueError("至少保留一句旁白和一个镜头。")
     previous = {item["shot"]: item for item in result.get("plan", [])}
+    reviews = {item["line"]: item["review"] for item in result.get("plan", []) if item.get("review")}
+    scripted = bool(result.get("scripted"))
     beats = []
     for number, edit in enumerate(edits, 1):
         shot = edit["shot"]
@@ -937,15 +946,23 @@ def remake(project, result, edits, progress):
         if not 2 <= spoken(line) <= 60:
             raise ValueError(f"第 {number} 句旁白请写 2 到 60 个字。")
         earlier = previous.get(shot, {})
-        beats.append({"shot": shot, "line": line, "shows": earlier.get("shows", candidates[shot]["action"]),
-                      "evidence": earlier.get("evidence") or candidates[shot]["description"]})
+        beat = {"shot": shot, "line": line, "shows": earlier.get("shows", candidates[shot]["action"]),
+                "evidence": earlier.get("evidence") or candidates[shot]["description"]}
+        # A checked line keeps its evidence while its words stay the same; a rewritten line has to be checked again.
+        review = reviews.get(line)
+        if review:
+            beat["review"] = review
+        beats.append(beat)
     thumbs = {identifier: path.read_bytes() for identifier, path in thumb_paths.items() if path.is_file()}
     base = result.get("base_missing", result.get("missing", ""))
-    if not base and candidates[beats[-1]["shot"]]["phase"] != "结果":
+    if not base and not scripted and candidates[beats[-1]["shot"]]["phase"] != "结果":
         base = result_gap(beats, candidates, "", False)
-    return render(project, result.get("topic") or project.get("quick_topic", ""), result["title"], beats, base,
-                  candidates, progress, checked=result.get("checklist", []), thumbs=thumbs,
-                  previous_folder=Path(result["video"]).parent)
+    fresh, prepared = render(project, result.get("topic") or project.get("quick_topic", ""), result["title"], beats, base,
+                             candidates, progress, checked=result.get("checklist", []), thumbs=thumbs,
+                             previous_folder=Path(result["video"]).parent, bounds=FREE_LENGTH if scripted else None)
+    if scripted:
+        fresh["scripted"] = True
+    return fresh, prepared
 
 
 def needs_reshoot(result):

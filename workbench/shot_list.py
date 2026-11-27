@@ -77,8 +77,16 @@ TEMPLATE_RULE = """
 {guide}"""
 
 
-def make(binary, topic, template=None):
-    """A fresh shot list for this topic, following a template's structure when one is chosen."""
+SCRIPT_RULE = """
+6. 旁白已经写好（下面的 lines，一行一句，不会再改）。清单按旁白的先后列画面：每句话都要有一条能直接配它的画面，
+   讲动作就拍这个动作，讲成品就拍成品，讲门店或服务就拍对应的场景；只有气氛的句子（问句、过渡、邀请）可以和相邻句共用一条。
+   条数不受第 1 条的限制，最多 {most} 条；seconds 按这句大约要读的时长（每秒约 4 个字）再多留 1 秒。"""
+
+
+def make(binary, topic, template=None, script=None):
+    """A fresh shot list for this topic, following a template's structure when one is chosen.
+
+    script: the lines of a written script; then the list names a picture for every sentence."""
     from . import benchmark
 
     o = options.get()
@@ -87,18 +95,23 @@ def make(binary, topic, template=None):
                                 result_rule="，必须有" if o.require_result else "，拍得到时写")
     if template:
         prompt += TEMPLATE_RULE.format(guide=benchmark.guide(template))
+    most = o.list_max
+    data = "\n\n主题：" + json.dumps(topic, ensure_ascii=False)
+    if script:
+        most = min(12, max(o.list_max, len(script) + 1))
+        prompt += SCRIPT_RULE.format(most=most)
+        data += "\nlines：" + json.dumps(list(script), ensure_ascii=False)
     with TemporaryDirectory(prefix="video-workbench-shotlist-") as scratch:
-        reply = json.loads(shot_labels.ask(binary, Path(scratch), LIST_SCHEMA,
-                                           prompt + "\n\n主题：" + json.dumps(topic, ensure_ascii=False)))
+        reply = json.loads(shot_labels.ask(binary, Path(scratch), LIST_SCHEMA, prompt + data))
     items = []
-    for item in reply["items"][:o.list_max]:
+    for item in reply["items"][:most]:
         what = tidy(item["what"], 40)
         if not what:
             continue
         items.append({"number": len(items) + 1, "role": item["role"], "what": what, "framing": item["framing"],
                       "seconds": min(o.item_max_seconds, max(o.item_min_seconds, int(item["seconds"]))),
                       "how": tidy(item["how"], 40)})
-    if (o.require_result and not any(item["role"] == "结果" for item in items)) or len(items) < min(3, o.list_min):
+    if (not script and o.require_result and not any(item["role"] == "结果" for item in items)) or len(items) < min(3, o.list_min):
         raise ValueError("拍摄清单没有写全开场、过程和结果，请把主题写得更具体后重试。")
     return {"topic": topic, "items": items, "created": time.strftime("%Y-%m-%d %H:%M"),
             "template": template["name"] if template else ""}

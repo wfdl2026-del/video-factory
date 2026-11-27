@@ -160,12 +160,12 @@ MODULES = (
      "desc": "上传到 Google Drive 文件夹。规划中。",
      "fields": [{"key": "folder", "label": "目标文件夹链接", "type": "link", "default": "", "planned": True}]},
     {"id": "jianying", "group": "专业", "name": "剪映草稿", "icon": "scissors", "needs": [], "default": True,
-     "desc": "生成可编辑的剪映三轨草稿，给剪辑师精修。在原工作台的高级制作里用。",
+     "desc": "把成片生成可编辑的剪映三轨草稿（画面、字幕、旁白），在剪映里精修；精修导出的版本可以直接交付。在视频的「发出去」里用。",
      "fields": [{"key": "draft_root", "label": "剪映草稿目录", "type": "path", "default": ""}]},
     {"id": "batch", "group": "专业", "name": "批量交付", "icon": "layers", "needs": [], "default": True,
-     "desc": "多条视频排队导出和交付。在原工作台里用。", "fields": []},
+     "desc": "在「视频项目」里勾选多条，一次导出发布包或上传飞书，一条失败不影响其他。", "fields": []},
     {"id": "factcheck", "group": "专业", "name": "文案池与依据核对", "icon": "book-check", "needs": ["write"], "default": True,
-     "desc": "按业务资料逐句核对文案依据。在原工作台里用。", "fields": []},
+     "desc": "在「文案库」里按产品资料逐句核对文案依据，审核通过的稿件直接做成视频，依据跟着每句进审片和定稿。", "fields": []},
 )
 MODULE_BY_ID = {item["id"]: item for item in MODULES}
 

@@ -12,12 +12,10 @@ import os
 from pathlib import Path
 import re
 import secrets
-import subprocess
-import sys
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
-from .. import pipeline as p
-from . import benchmarks, catalog, environment, providers, studio
+from .. import pipeline as p, quick_video
+from . import benchmarks, catalog, copybook, environment, footage, handoff, providers, studio
 from .. import benchmark
 from .jobs import Jobs
 from .keystore import default_store, hint
@@ -31,11 +29,10 @@ VERSION = "0.1"
 class Console:
     """Everything a request handler needs; one per running server."""
 
-    def __init__(self, settings, *, legacy=None, jobs=None):
+    def __init__(self, settings, *, jobs=None):
         self.settings = settings
         self.jobs = jobs or Jobs()
         self.token = secrets.token_urlsafe(24)
-        self.legacy = legacy or open_legacy
         self.port = 0
 
     def state(self):
@@ -138,9 +135,27 @@ class Console:
         if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel" and method == "POST":
             self.jobs.get(parts[1]).cancelled.set()
             return {"message": "已请求取消。"}
-        if route == ("POST", "legacy"):
-            self.legacy()
-            return {"message": "原工作台正在打开。"}
+        if parts[:1] == ["copybook"]:
+            return self.copybook(method, parts[1:], body)
+        if parts[:1] == ["footage"]:
+            return self.footage(method, parts[1:], body)
+        if route == ("GET", "finals"):
+            return {"finals": [dict(item, video_url=self.media(item["video"]) if item["exists"] else "")
+                               for item in footage.finals(str(body.get("q", "")))]}
+        if route == ("GET", "drafts"):
+            return {"drafts": handoff.old_drafts()}
+        if route == ("POST", "drafts", "restore"):
+            return {"id": handoff.restore(str(body.get("output", "")))}
+        if route == ("POST", "batch"):
+            ids = [str(item) for item in body.get("ids") or []][:50]
+            link, package, folder = str(body.get("link", "")).strip(), bool(body.get("package")), str(body.get("folder", "")).strip()
+            if link:
+                handoff.feishu_target(s, {}, link)   # a wrong link fails now, not after the first video
+                environment.require("lark")
+            job = self.jobs.start("batch", f"批量交付 {len(ids)} 条", lambda job: handoff.batch(s, ids, link, package, folder, job))
+            return {"job": job.id}
+        if route == ("POST", "open-link"):
+            return {"message": handoff.open_link(body.get("url", ""))}
         if parts[:1] == ["projects"]:
             return self.projects(method, parts[1:], body)
         if parts[:1] == ["benchmarks"]:
@@ -252,6 +267,13 @@ class Console:
             result["video_url"] = self.media(result["video"])
             for item in result["candidates"]:
                 item["image"] = self.media(item["image"])
+            record = shelf.entries[identifier]
+            fresh = quick_video.existing_result(record)
+            result["review"] = handoff.review_state(record, fresh)
+            result["delivery"] = handoff.delivery_state(record, fresh)
+            edited = result["delivery"].get("edited")
+            if edited:
+                edited["video_url"] = self.media(edited["video"])
         out["jobs"] = [job.view(len(job.lines)) | {"lines": job.lines[-6:]} for job in self.jobs.running()
                        if getattr(job, "project", "") == identifier]
         return out
@@ -303,10 +325,125 @@ class Console:
             return {"folder": studio.export(s, identifier, body.get("folder", ""))}
         if action == "open" and method == "POST":
             return {"message": studio.open_folder(body.get("path", ""))}
-        if action == "legacy" and method == "POST":
-            studio.library().activate(identifier)
-            self.legacy()
-            return {"message": "原工作台正在打开这条视频，剪映精修和飞书交付在那里做。"}
+        if action == "library" and method == "POST":
+            chosen = [str(item) for item in body.get("paths") or []]
+            known = {item["path"] for item in footage.clips()}
+            added, errors = studio.add_assets(identifier, [item for item in chosen if item in known])
+            return {"added": added, "errors": errors, **self.project_view(identifier)}
+        if action == "note" and method == "POST":
+            handoff.set_note(identifier, int(body.get("number", 0)), str(body.get("kind", "")), body.get("text", ""))
+            return self.project_view(identifier)
+        if action == "approve" and method == "POST":
+            handoff.approve(identifier)
+            return self.project_view(identifier)
+        if action == "withdraw" and method == "POST":
+            handoff.withdraw(identifier)
+            return self.project_view(identifier)
+        if action == "finalize" and method == "POST":
+            done = handoff.finalize(identifier)
+            return {**done, **self.project_view(identifier)}
+        if action == "draft" and method == "POST":
+            environment.require("jianying_draft")   # the toast offers the install, not a failed job
+            return self.start(identifier, "jianying", "生成剪映草稿", lambda job: handoff.make_draft(s, identifier, job))
+        if action == "editor" and method == "POST":
+            return self.start(identifier, "jianying", "在剪映打开", lambda job: handoff.open_in_editor(identifier, job))
+        if action == "editor-export" and method == "POST":
+            return self.start(identifier, "jianying", "剪映导出精修版", lambda job: handoff.export_from_editor(identifier, job))
+        if action == "edited" and method == "POST":
+            picked = handoff.pick_edited(identifier)
+            return {"picked": picked or "", **self.project_view(identifier)}
+        if action == "edited" and method == "PUT":
+            handoff.choose_version(identifier, bool(body.get("use")))
+            return self.project_view(identifier)
+        if action == "feishu" and method == "POST":
+            record = studio.library().entries.get(identifier) or {}
+            link, _ = handoff.feishu_target(s, record, body.get("link", ""))
+            studio.change(identifier, lambda record: record.__setitem__("feishu_folder", link))
+            environment.require("lark")
+            return self.start(identifier, "feishu", "上传飞书", lambda job: handoff.send(s, identifier, body.get("link", ""), job))
+        raise LookupError
+
+    # ---------- 文案库 ----------
+    def copybook(self, method, parts, body):
+        s = self.settings
+        if parts == ["approved"] and method == "GET":
+            return {"scripts": copybook.approved()}
+        if not parts:
+            if method == "GET":
+                return {"products": copybook.listing()}
+            if method == "POST":
+                return {"id": copybook.create(body.get("name", ""))}
+        identifier, rest = parts[0], parts[1:]
+        if not rest:
+            if method == "GET":
+                out = copybook.view(identifier)
+                out["jobs"] = [job.view(len(job.lines)) for job in self.jobs.running() if getattr(job, "project", "") == "copy:" + identifier]
+                return out
+            if method == "PATCH":
+                copybook.edit(identifier, body)
+                return copybook.view(identifier)
+            if method == "DELETE":
+                copybook.delete(identifier)
+                return {"ok": True}
+        action = rest[0]
+        if action == "facts" and method == "POST":
+            copybook.save_fact(identifier, str(body.get("id", "")), body)
+            return copybook.view(identifier)
+        if action == "facts" and method == "DELETE":
+            copybook.delete_fact(identifier, str(body.get("id", "")))
+            return copybook.view(identifier)
+        if action in ("generate", "review") and method == "POST":
+            busy = [job for job in self.jobs.running() if getattr(job, "project", "") == "copy:" + identifier]
+            if busy:
+                return {"job": busy[0].id}
+            if action == "generate":
+                job = self.jobs.start("copy", "写候选稿", lambda job: copybook.generate(s, identifier, job))
+            else:
+                text = str(body.get("text", ""))
+                job = self.jobs.start("copy", "核对依据", lambda job: copybook.review(s, identifier, text, job))
+            job.project = "copy:" + identifier
+            return {"job": job.id}
+        if action == "scripts" and method == "POST":
+            copybook.save_script(identifier, str(body.get("title", "")), str(body.get("text", "")), str(body.get("status", "")),
+                                 str(body.get("parent", "")))
+            return copybook.view(identifier)
+        if action == "scripts" and method == "DELETE":
+            copybook.delete_script(identifier, str(body.get("id", "")))
+            return copybook.view(identifier)
+        if action == "use" and method == "POST":
+            return {"id": copybook.use(identifier, str(body.get("script", "")), str(body.get("project", "")))}
+        raise LookupError
+
+    # ---------- 素材库 ----------
+    def footage(self, method, parts, body):
+        s = self.settings
+        if not parts and method == "GET":
+            rows = footage.clips()
+            for row in rows:
+                row["thumb"] = f"/thumb?path={quote(row['path'])}&t={self.token}" if not row["missing"] else ""
+            return {"clips": rows, "projects": [{"id": key, "title": record.get("title") or "短视频"}
+                                                for key, record in sorted(studio.library().entries.items(),
+                                                                          key=lambda pair: pair[1].get("web_updated") or 0, reverse=True)]}
+        if parts == ["clip"] and method == "GET":
+            out = footage.detail(s, str(body.get("path", "")))
+            out["video_url"] = self.media(out["path"]) if not out["missing"] else ""
+            return out
+        if parts == ["tags"] and method == "PUT":
+            footage.set_tags(str(body.get("path", "")), body.get("tags", []))
+            return {"ok": True}
+        if parts == ["label"] and method == "POST":
+            paths = [str(item) for item in body.get("paths") or []][:40]
+            job = self.jobs.start("label", f"识别 {len(paths)} 段素材", lambda job: footage.label(s, paths, job))
+            return {"job": job.id}
+        if parts == ["cut"] and method == "POST":
+            clip = footage.cut(str(body.get("path", "")), body.get("start_ms", 0), body.get("end_ms", 0), str(body.get("project", "")))
+            return {"path": clip["path"], "name": clip["name"]}
+        if parts == ["pick"] and method == "POST":
+            added, errors = footage.add_loose(studio.pick_files())
+            return {"added": added, "errors": errors}
+        if parts == ["forget"] and method == "POST":
+            footage.forget(str(body.get("path", "")))
+            return {"ok": True}
         raise LookupError
 
     def provider(self, provider_id):
@@ -314,14 +451,6 @@ class Console:
             if item["id"] == provider_id:
                 return item
         raise ValueError("没有找到这个服务。")
-
-
-def open_legacy():
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    python = Path(sys.executable)
-    windowed = python.with_name("pythonw.exe")
-    subprocess.Popen([str(windowed if windowed.is_file() else python), "-m", "workbench"],
-                     cwd=str(Path(__file__).resolve().parents[2]), creationflags=flags)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -471,12 +600,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.FORBIDDEN, {"error": "页面已过期，请刷新。"})
         try:
             target = Path(query.get("path", "")).resolve()
+            known = footage.known_files()
             if path == "/thumb":
-                known = {item["path"] for record in studio.library().entries.values() for item in record.get("assets", [])}
                 if str(target) not in known:
                     raise ValueError
                 target = studio.asset_thumb(target)
-            elif not any(target.is_relative_to(root) for root in studio.media_roots()) or not target.is_file():
+            elif not (any(target.is_relative_to(root) for root in studio.media_roots()) or str(target) in known) \
+                    or not target.is_file():
                 raise ValueError
         except (ValueError, OSError):
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "没有这个文件。"})

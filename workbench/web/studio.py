@@ -1,8 +1,8 @@
-"""Videos in the web console: the same project records, footage and one-click pipeline as the Tk workbench.
+"""Videos in the web console: project records, footage, the one-click pipeline and videos from a written script.
 
-Projects live in the shared .workbench/projects.json, so a video started here opens in the Tk workbench for 剪映 and
-飞书 delivery. Every model call in a job goes through the routes chosen in 模型与服务 (ai.Router), and every number the
-modules expose is applied for the job (options.Options).
+Projects live in .workbench/projects.json (the file the old Tk workbench used, so its projects show up here too).
+Every model call in a job goes through the routes chosen in 模型与服务 (ai.Router), and every number the modules
+expose is applied for the job (options.Options). 剪映, 飞书, 审片 and 定稿 are in handoff.py.
 """
 
 from copy import deepcopy
@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from .. import ai, benchmark, minimax_voice, options, pipeline as p, projects, publish, quick_video, shot_list
+from .. import ai, benchmark, minimax_voice, options, pipeline as p, projects, publish, quick_video, scripted, shot_list
 from . import catalog, environment
 
 UPLOADS = p.DATA_HOME / "素材"
@@ -126,16 +126,28 @@ def summary(identifier, record):
     status = "draft"
     if result:
         status = "reshoot" if quick_video.needs_reshoot(result) else "ready"
+        if record.get("web_review", {}).get("signature") == result["signature"]:
+            status = "approved"
         if record.get("web_exported"):
             status = "exported"
+        if record.get("web_final", {}).get("signature") == result["signature"]:
+            status = "final"
+        if (record.get("quick_delivery") or {}).get("sha256"):
+            status = "delivered"
     elif record.get("assets"):
         status = "footage"
     elif record.get("shot_list"):
         status = "planned"
-    return {"id": identifier, "title": record.get("title") or "短视频项目", "topic": record.get("quick_topic", ""),
+    return {"id": identifier, "title": record.get("title") or "短视频项目", "topic": record.get("quick_topic", "") or
+            (record.get("script") or {}).get("title", ""), "mode": mode(record),
             "status": status, "clips": len([item for item in record.get("assets", []) if not item.get("quick_cut")]),
             "duration": result["duration"] if result else None, "cover": cover_image(result) if result else "",
             "updated": record.get("web_updated") or 0}
+
+
+def mode(record):
+    """"ai": the model writes the narration from the footage; "script": a person's lines, the model picks pictures."""
+    return "script" if record.get("mode") == "script" else "ai"
 
 
 def cover_image(result):
@@ -159,18 +171,21 @@ def detail(identifier, record):
     out["shortage"] = record.get("quick_shortage")
     out["template"] = record.get("template")
     out["selection"] = record.get("quick_selection")
+    out["script"] = record.get("script")
+    out["restored"] = bool(record.get("restored"))
     result = quick_video.existing_result(record)
     if result:
         folder = Path(result["video"]).parent
         candidates = {}
         try:
             candidates, _ = quick_video.load_candidates(result)
-        except ValueError:
+        except (ValueError, OSError):   # a moved original, or a video the old workbench made without candidates
             pass
         out["result"] = {
             "video": result["video"], "title": result["title"], "duration": result["duration"], "voice": result["voice"],
             "missing": result["missing"], "plan": result.get("plan", []), "checklist": result.get("checklist", []),
-            "selection": result.get("selection"), "similarity": result.get("similarity"),
+            "selection": result.get("selection"), "similarity": result.get("similarity"), "scripted": bool(result.get("scripted")),
+            "signature": result["signature"],
             "template": result.get("template", ""),
             "unclear": shot_list.unclear(result.get("checklist") or []), "summary": shot_list.summary(result.get("checklist") or []),
             "publish": result.get("publish"), "publish_error": result.get("publish_error", ""),
@@ -224,6 +239,17 @@ def edit(identifier, values):
             if len(topic) > 240:
                 raise ValueError("主题最多 240 字，用一句话说清楚就好。")
             record["quick_topic"] = topic
+        if "mode" in values:
+            record["mode"] = "script" if values["mode"] == "script" else "ai"
+        if "script" in values:
+            given = values["script"] or {}
+            lines = given.get("lines") or []
+            if isinstance(lines, str):
+                lines = lines.splitlines()
+            kept = record.get("script") or {}
+            record["script"] = {"title": " ".join(str(given.get("title", kept.get("title", ""))).split())[:40],
+                                "lines": script_lines(lines, kept), **({"source": kept["source"]} if kept.get("source") else {})}
+            record["mode"] = "script"
         if "template" in values:
             chosen = str(values["template"] or "")
             if not chosen:
@@ -232,6 +258,14 @@ def edit(identifier, values):
                 record["template"] = benchmark.snapshot(benchmark.template(chosen))
                 benchmark.count_use(chosen)
     change(identifier, update)
+
+
+def script_lines(lines, kept):
+    """Typed lines; one retyped word for word keeps the evidence 文案库 checked it against (the page never sends any)."""
+    checked = {item["text"]: item for item in kept.get("lines", [])}
+    texts = [quick_video.tidy(str(item.get("text", "") if isinstance(item, dict) else item)) for item in lines]
+    texts = [text for text in texts if text]
+    return scripted.clean_lines([checked.get(text) or {"text": text} for text in texts]) if texts else []
 
 
 def add_assets(identifier, paths):
@@ -288,14 +322,24 @@ def pick_files():
 
 
 # ---------- jobs ----------
+def topic_of(record):
+    """What the video is about: the sentence typed in step 1, else a written script's title."""
+    return (record.get("quick_topic", "") or (record.get("script") or {}).get("title", "")).strip()
+
+
 def make_shot_list(settings, identifier, job):
-    record = library().entries.get(identifier)
-    topic = (record or {}).get("quick_topic", "").strip()
+    record = library().entries.get(identifier) or {}
+    topic = topic_of(record)
+    lines = [item["text"] for item in (record.get("script") or {}).get("lines", [])] if mode(record) == "script" else None
+    if mode(record) == "script" and not lines:
+        raise ValueError("先写好旁白，一行一句。")
+    if not topic and lines:
+        topic = lines[0]
     if not topic:
         raise ValueError("先写一句这条视频想讲什么。")
     with running(settings, job) as router:
         job.progress("正在写拍摄清单…", 20)
-        listing = shot_list.make(router, topic, (record or {}).get("template"))
+        listing = shot_list.make(router, topic, record.get("template"), script=lines)
     change(identifier, lambda record: record.__setitem__("shot_list", listing))
     return {"items": len(listing["items"]), "services": router.summary()}
 
@@ -304,8 +348,11 @@ def generate(settings, identifier, job):
     record = library().entries.get(identifier)
     if record is None:
         raise ValueError("没有这个视频项目。")
-    topic = record.get("quick_topic", "").strip()
-    if not topic:
+    topic = topic_of(record)
+    written = mode(record) == "script"
+    if written and not (record.get("script") or {}).get("lines"):
+        raise ValueError("先在第一步写好旁白，一行一句。")
+    if not written and not topic:
         raise ValueError("先在第一步写一句这条视频想讲什么。")
     if not [item for item in record["assets"] if not item.get("quick_cut")]:
         raise ValueError("先在第二步放入拍好的视频。")
@@ -317,7 +364,12 @@ def generate(settings, identifier, job):
             done = next((index for index, word in enumerate(steps) if word in note), None)
             job.progress(note, 5 + (done or 0) * 9)
         try:
-            result, _ = quick_video.make(project, topic, progress)
+            if written and record.get("restored") and record.get("rows") and not quick_video.existing_result(record):
+                result, _ = scripted.from_rows(project, progress)
+            elif written:
+                result, _ = scripted.make(project, record["script"], progress)
+            else:
+                result, _ = quick_video.make(project, topic, progress)
         except quick_video.PlanError as error:
             # Kept on the project so the footage step shows what to film next and why each clip was or was not
             # used, not only the job bar.
@@ -368,8 +420,12 @@ def finish(identifier, project, result, router):
         record["assets"] = footage + cuts
         record.update({key: project[key] for key in ("rows", "title", "voice_provider") if key in project})
         record.update(quick_result=result, quick_delivery={}, web_exported="")
-        record.pop("quick_shortage", None)
-        record.pop("quick_selection", None)
+        if result.get("scripted") and mode(record) == "script":
+            # Lines changed on the result page are the script from now on.
+            record.setdefault("script", {})["lines"] = [{"text": item["line"], **({"review": item["review"]} if item.get("review") else {})}
+                                                        for item in result.get("plan", [])]
+        for key in ("quick_shortage", "quick_selection", "review_notes", "web_review", "web_draft", "web_jianying"):
+            record.pop(key, None)
     change(identifier, update)
     return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
 
@@ -402,7 +458,8 @@ def open_folder(path):
 
 
 def media_roots():
-    return [p.OUTPUT.resolve(), UPLOADS.resolve(), (p.STATE / "thumbs").resolve(), benchmark.benchmark_root().resolve()]
+    return [p.OUTPUT.resolve(), UPLOADS.resolve(), (p.STATE / "thumbs").resolve(), benchmark.benchmark_root().resolve(),
+            (p.STATE / "segments").resolve()]
 
 
 def asset_thumb(path):

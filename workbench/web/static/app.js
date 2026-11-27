@@ -62,7 +62,7 @@ function routeOk(cap) { const r = ST.routes[cap] || []; return usable(byId(r[0])
 
 /* ---------- shell ---------- */
 const NAV = [
-  ["工作区", [["overview", "layout-dashboard", "总览"], ["projects", "clapperboard", "视频项目"], ["benchmark", "scan-search", "对标拆解"], ["templates", "layout-template", "模板库"], ["library", "film", "素材库"], ["queue", "list-video", "任务队列"]]],
+  ["工作区", [["overview", "layout-dashboard", "总览"], ["projects", "clapperboard", "视频项目"], ["copy", "book-open-check", "文案库"], ["benchmark", "scan-search", "对标拆解"], ["templates", "layout-template", "模板库"], ["library", "film", "素材库"], ["finals", "archive", "定稿归档"], ["queue", "list-video", "任务队列"]]],
   ["配置中心", [["models", "cpu", "模型与服务"], ["modules", "blocks", "功能模块"], ["platforms", "smartphone", "发布平台"], ["brand", "store", "品牌与门店"], ["words", "shield-alert", "违规词库"], ["environment", "package-check", "运行环境"], ["system", "sliders-horizontal", "系统"]]],
 ];
 function renderRail() {
@@ -95,7 +95,7 @@ PAGES.overview = () => {
   blocked.forEach(m => todo.push(["link-2", `「${m.name}」需要${m.needs.filter(c => !routeOk(c)).map(capName).join("、")}，还没有可用的服务`, "models"]));
   if (!ST.shops.length) todo.push(["store", "还没有填门店资料，文案只能描述画面，讲不出卖点", "brand"]);
   if (!ST.modules.feishu.values.folder && ST.modules.feishu.enabled) todo.push(["send", "飞书交付开着，但还没填目标文件夹", "modules"]);
-  return phead("总览", "做视频在「视频项目」里，按这里配好的服务和模块运行。剪映精修和飞书交付暂时还在原工作台。",
+  return phead("总览", "做视频在「视频项目」里，按这里配好的服务和模块运行。审片在「看成片」，剪映精修、飞书交付和定稿在「发出去」。",
     `<button class="btn" data-go="models">${I("clipboard-paste")}粘贴 Key 添加服务</button><button class="btn primary" data-sv-new>${I("plus")}新建视频</button>`) + `
   <div class="grid g4">
     <div class="card kpi"><span class="l">${I("cpu")}可用服务</span><span class="v">${ready}</span><span class="s">共 ${ST.providers.length} 个，已停用 ${ST.providers.filter(p => !p.enabled).length} 个</span></div>
@@ -120,7 +120,7 @@ const PLANNED = {
 };
 function planned(route) { const p = PLANNED[route];
   return phead(p.title, "") + `<div class="card"><div class="bd stack" style="align-items:flex-start;max-width:640px"><span class="ico acc">${I(p.ic)}</span><h2>第 ${p.step} 步开发</h2><p class="ink2">${esc(p.text)}</p>
-    <p class="small muted">在这之前，做视频请用原工作台。这里配好的服务和模块，接入后会直接生效。</p><button class="btn primary" data-act="legacy">${I("app-window")}打开原工作台</button></div></div>`; }
+    <p class="small muted">这里配好的服务和模块，做好后会直接生效。</p></div></div>`; }
 
 /* ---------- 模型与服务 ---------- */
 PAGES.models = () => {
@@ -135,7 +135,7 @@ PAGES.models = () => {
     `<button class="btn primary" data-act="addprov">${I("clipboard-paste")}粘贴 Key 添加服务</button>`) + `
   <div class="card"><div class="hd"><div class="t"><h2>能力分配</h2><span class="small muted">只列出支持这项能力的服务，改了马上保存</span></div></div><div class="tw"><table class="t"><thead><tr><th style="width:30%">能力</th><th>首选</th><th>备用</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></div>
   <div class="card"><div class="hd"><div class="t"><h2>服务</h2>${badge("", ST.providers.length + " 个")}</div><span class="small muted">Key 存在 Windows 凭据管理器里，不进设置文件，也不会被导出</span></div>${list}</div>
-  <p class="small muted">网页里生成视频时按这里的分配调用；首选失败会换备用，并在视频的「这次用到的服务」里写明原因。原工作台仍按原来的方式调用 Codex 和配音。</p>`;
+  <p class="small muted">网页里生成视频时按这里的分配调用；首选失败会换备用，并在视频的「这次用到的服务」里写明原因。</p>`;
 };
 AFTER.models = () => {
   $$("[data-route]").forEach(el => el.onchange = () => { const cap = el.dataset.route, slot = +el.dataset.slot, pair = [...(ST.routes[cap] || ["", ""])];
@@ -490,7 +490,6 @@ document.addEventListener("click", async e => {
   if (t.dataset.wdel) { UI.wordsDraft.custom.splice(+t.dataset.wdel, 1); return render(); }
   const a = t.dataset.act; if (!a) return;
   try {
-    if (a === "legacy") { const r = await api("POST", "legacy"); return toast(r.message, "app-window"); }
     if (a === "addprov") return addProvider();
     if (a === "installall") { for (const c of ST.components.filter(x => x.state === "missing" && x.installable)) { await api("POST", `environment/${c.id}/install`); } await refreshState(); return toast("已开始安装，可以在列表里看进度", "download"); }
     if (a === "addplat") { UI.platDraft.push({ name: "新平台", enabled: true, cover: "9:16", title_max: 30, tags_max: 5, body: false, tone: "", top: 320, side: 120, bottom: 420 }); UI.platform = UI.platDraft.length - 1; return render(); }

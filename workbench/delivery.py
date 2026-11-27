@@ -130,7 +130,7 @@ def receipt_for(path):
 
 
 def lark_binary():
-    executable = shutil.which("lark-cli.exe")
+    executable = shutil.which("lark-cli.exe") or (shutil.which("lark-cli") if os.name != "nt" else None)
     if executable:
         return Path(executable)
     shim = shutil.which("lark-cli.cmd")
@@ -230,19 +230,26 @@ def wait_for_video(path, stop, timeout=900, alternates=()):
 
 @contextmanager
 def upload_lock(output, name=".feishu-upload.lock"):
-    import msvcrt  # Windows only; imported here so the rest of the module loads anywhere
-
+    """One upload per output folder at a time, across workbench windows and processes."""
     with (output / name).open("a+b") as handle:
         handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            lock, unlock = (lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1),
+                            lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1))
+        else:
+            import fcntl
+            lock, unlock = (lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB),
+                            lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_UN))
         try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            lock()
         except OSError as error:
             raise ValueError("这份成片正在由另一个工作台上传。") from error
         try:
             yield
         finally:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            unlock()
 
 
 def upload_video(binary, snapshot, target, name, stop, progress):
