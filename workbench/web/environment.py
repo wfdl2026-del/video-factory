@@ -57,6 +57,8 @@ COMPONENTS = (
      "for": "保存 API Key、剪映窗口操作", "windows": True, "required": True},
     {"id": "jianying_draft", "name": "剪映草稿组件", "kind": "python", "module": "pyJianYingDraft", "package": "pyJianYingDraft", "for": "生成剪映草稿"},
     {"id": "mediainfo", "name": "媒体信息组件", "kind": "python", "module": "pymediainfo", "package": "pymediainfo", "for": "读取素材信息"},
+    {"id": "yt_dlp", "name": "链接下载组件", "kind": "python", "module": "yt_dlp", "package": "yt-dlp",
+     "for": "粘贴抖音、快手等平台链接下载对标视频（总是装最新版，平台改版后点「一键安装」更新）"},
     {"id": "uiautomation", "name": "界面自动化组件", "kind": "python", "module": "uiautomation", "package": "uiautomation",
      "for": "剪映自动导出", "windows": True},
     {"id": "ffmpeg", "name": "FFmpeg 和 FFprobe", "kind": "ffmpeg", "for": "切镜头、合成视频、抽帧", "required": True},

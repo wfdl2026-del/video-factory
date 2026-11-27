@@ -12,7 +12,7 @@ CAPABILITIES = (
     {"id": "video", "name": "看整段视频", "use": "对标拆解时连声音一起看完整条视频（没有时逐个镜头看画面）"},
     {"id": "write", "name": "写清单和文案", "use": "拍摄清单、各平台文案和封面标题（只发文字）"},
     {"id": "voice", "name": "配音", "use": "成片旁白"},
-    {"id": "asr", "name": "语音转文字", "use": "对标视频的旁白原文（没有时读画面字幕）"},
+    {"id": "asr", "name": "语音转文字", "use": "对标视频的旁白原文：Gemini，或硅基流动 SenseVoice、OpenAI Whisper 等转写模型（没有时读画面字幕）"},
     {"id": "cover", "name": "封面标题", "use": "目前随文案一起由「写清单和文案」生成"},
 )
 CAPABILITY_IDS = tuple(item["id"] for item in CAPABILITIES)
@@ -23,7 +23,7 @@ ROUTE_NEEDS = {"cover": "write"}
 KINDS = {
     "codex_cli": {"name": "Codex", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
     "claude_cli": {"name": "Claude Code", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
-    "openai": {"name": "OpenAI 兼容接口", "label": "API", "caps": ("see", "write", "cover"), "key": True},
+    "openai": {"name": "OpenAI 兼容接口", "label": "API", "caps": ("see", "write", "asr", "cover"), "key": True},
     "gemini": {"name": "Google Gemini", "label": "API", "caps": ("see", "video", "write", "asr", "cover"), "key": True},
     "anthropic": {"name": "Claude API", "label": "API", "caps": ("see", "write", "cover"), "key": True},
     "minimax": {"name": "MiniMax 配音", "label": "API", "caps": ("voice",), "key": True},
@@ -100,8 +100,11 @@ MODULES = (
      "fields": [
          {"key": "similarity_alert", "label": "旁白和对标原话相似度提醒线", "type": "int", "min": 10, "max": 90, "default": 40, "unit": "%",
           "note": "生成的旁白超过这条线会退回重写，成片页显示实际相似度。"},
-         {"key": "link_parse", "label": "粘贴平台链接自动下载", "type": "bool", "default": False, "planned": True,
-          "note": "平台规则和反爬会变，默认关闭，先用上传文件或录屏。"},
+         {"key": "link_parse", "label": "粘贴平台链接自动下载", "type": "bool", "default": True,
+          "note": "需要「运行环境」里的链接下载组件。平台常改版或要求登录，下载不了时改为上传文件或录屏。"},
+         {"key": "cookies_browser", "label": "下载时用哪个浏览器的登录状态", "type": "select", "default": "",
+          "options": [["", "不用（只下载公开视频）"], ["edge", "Edge"], ["chrome", "Chrome"], ["firefox", "Firefox"]],
+          "note": "抖音等平台常要求登录后才能下载。选一个这台电脑上已登录该平台的浏览器；只在本机读取，不会上传。"},
          {"key": "keep_days", "label": "对标原片保留", "type": "int", "min": 1, "max": 365, "default": 30, "unit": "天",
           "note": "到期只删工作台复制的原片，拆解结果和截图保留。"},
      ]},

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+import shutil
 import time
 
 from .. import benchmark, pipeline as p
@@ -20,11 +21,33 @@ def upload_target(name):
     return folder / f"{int(time.time() * 1000)}-{clean}"
 
 
-def add(path, name="", move=False):
+def add(path, name="", move=False, source_url=""):
     path = Path(path)
     p.clip_info(path)   # readable video, or a clear error before anything is kept
-    record = benchmark.new_benchmark(path, name or re.sub(r"^\d+-", "", path.stem), move=move)
+    record = benchmark.new_benchmark(path, name or re.sub(r"^\d+-", "", path.stem), move=move, source_url=source_url)
     return record["id"]
+
+
+def from_link(settings, text, job):
+    """The link job: download the video a pasted share text points to, keep it as a benchmark, then take it apart."""
+    values = settings.module_values(settings.raw(), "benchmark")
+    if not settings.raw()["modules"]["benchmark"]["enabled"]:
+        raise ValueError("「对标拆解」模块已关闭，请在「功能模块」里打开。")
+    if not values.get("link_parse"):
+        raise ValueError("「粘贴平台链接自动下载」已关闭，请在「功能模块 → 对标拆解」里打开，或改为上传文件。")
+    url = benchmark.link_in(text)
+    environment.require("yt_dlp")
+    environment.require("ffmpeg")
+    folder = benchmark.benchmark_root() / "incoming" / f"link-{int(time.time() * 1000)}"
+    try:
+        path, title = benchmark.download(url, folder, lambda note: job.progress(note, 10),
+                                         browser=values.get("cookies_browser") or "")
+        identifier = add(path, title or "链接视频", move=True, source_url=url)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    job.project = "bench:" + identifier
+    job.result_hint = identifier
+    return {"id": identifier, **analyze(settings, identifier, job)}
 
 
 def view(record, media, running=False):

@@ -161,6 +161,11 @@ class Console:
                 return {"benchmarks": [benchmarks.summary(item, self.media, bool(self.bench_job(item["id"])))
                                        for item in benchmark.benchmarks()],
                         "templates": benchmark.templates()}
+        if parts == ["link"] and method == "POST":
+            text = str(body.get("text", ""))[:2000]
+            benchmark.link_in(text)   # a clear error now, before a job starts
+            job = self.jobs.start("benchmark", "下载并拆解对标", lambda job: benchmarks.from_link(s, text, job))
+            return {"job": job.id}
         if parts == ["pick"] and method == "POST":
             chosen = studio.pick_files()
             if not chosen:

@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import threading
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -185,8 +186,54 @@ def ask_gemini_media(provider, key, prompt, media, mime):
         raise Unfit("Gemini 没有返回内容（可能被安全设置拦截）") from None
 
 
+def multipart(fields, files):
+    """A multipart/form-data body: fields {name: text}, files {name: (filename, bytes, mime)}."""
+    boundary = "----VideoWorkbench" + uuid.uuid4().hex
+    out = bytearray()
+    for name, value in fields.items():
+        out += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").encode("utf-8")
+    for name, (filename, data, mime) in files.items():
+        out += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {mime}\r\n\r\n").encode("utf-8") + data + b"\r\n"
+    out += f"--{boundary}--\r\n".encode("ascii")
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_openai(provider, key, prompt, media, mime):
+    """Speech to text through an OpenAI-compatible /audio/transcriptions endpoint (OpenAI Whisper, 硅基流动
+    SenseVoice, Groq and others). The prompt is not sent: these endpoints only transcribe."""
+    from .web.providers import redact
+    data = Path(media).read_bytes()
+    if len(data) > 24 * 1024 * 1024:
+        raise ValueError(f"音频 {len(data) // 1024 // 1024} MB，超过转写接口一次能收的 25 MB")
+    body, kind = multipart({"model": provider["model"], "response_format": "json"},
+                           {"file": (Path(media).name, data, mime)})
+    request = Request(provider["base"].rstrip("/") + "/audio/transcriptions", data=body,
+                      headers={"Content-Type": kind, "Authorization": f"Bearer {key}", "User-Agent": "VideoWorkbench"})
+    try:
+        with urlopen(request, timeout=600) as response:
+            reply = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:300]
+        if error.code in (401, 403):
+            raise ValueError("服务拒绝了 Key（没有权限、已失效或余额不足）。") from None
+        if error.code == 404:
+            raise ValueError("这个接口没有语音转写（/audio/transcriptions），换一个支持转写的服务或模型") from None
+        raise ValueError(redact(f"服务返回错误 {error.code}：{detail}", key)) from None
+    except (URLError, TimeoutError, OSError) as error:
+        raise ValueError(redact(f"连不上服务：{getattr(error, 'reason', error)}", key)) from None
+    except ValueError:
+        raise ValueError("服务返回的不是 JSON。") from None
+    if not isinstance(reply, dict) or not isinstance(reply.get("text"), str):
+        raise Unfit("转写接口没有返回 text")
+    return json.dumps({"text": reply["text"]}, ensure_ascii=False)
+
+
 API_ADAPTERS = {"openai": ask_openai, "gemini": ask_gemini, "anthropic": ask_anthropic}
-MEDIA_ADAPTERS = {"gemini": ask_gemini_media}
+# Whole files per capability: Gemini reads a video with its sound and transcribes audio; OpenAI-compatible
+# services only transcribe.
+MEDIA_ADAPTERS = {"video": {"gemini": ask_gemini_media},
+                  "asr": {"gemini": ask_gemini_media, "openai": transcribe_openai}}
 
 
 # ---------- router ----------
@@ -232,9 +279,9 @@ class Router:
         for index, (provider, key) in enumerate(chain):
             started = time.time()
             try:
-                adapter = MEDIA_ADAPTERS.get(provider["kind"])
+                adapter = MEDIA_ADAPTERS.get(capability, {}).get(provider["kind"])
                 if not adapter:
-                    raise ValueError("这类服务不能直接看整段视频或听音频")
+                    raise ValueError("这类服务不能直接看整段视频" if capability == "video" else "这类服务不能转写语音")
                 if not key:
                     raise ValueError("没有填 API Key")
                 full = prompt + json_instruction(schema)

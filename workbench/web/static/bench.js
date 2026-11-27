@@ -30,7 +30,7 @@ function watchBench(jobId, id) {
     if (j.status === "running") return setTimeout(tick, 1200);
     BV.job = null;
     if (j.status === "done") toast("对标拆解完成"); else toast(j.error || "对标拆解没有完成", "alert-triangle", true);
-    BV.list = null; BV.id = id; loadBenchList();
+    BV.list = null; BV.id = (j.result && j.result.id) || id || BV.id; loadBenchList();
   };
   tick();
 }
@@ -47,7 +47,8 @@ PAGES.benchmark = () => {
   const on = ST.modules.benchmark.enabled;
   const head = phead("对标拆解", "上传一条拍得好的同行视频，拆出它的结构、文案、镜头和节奏，存成模板或直接生成你的拍摄清单。只借结构和手法，不搬原话和画面。",
     `<button class="btn" data-bv-pick ${on ? "" : "disabled"}>${I("folder-open")}从电脑里选</button><label class="btn primary" for="bv-file" ${on ? "" : 'aria-disabled="true"'}>${I("upload")}上传对标视频<input id="bv-file" type="file" accept="video/*" hidden ${on ? "" : "disabled"}></label>`);
-  const off = on ? "" : `<div class="card" style="border-color:var(--warn)"><div class="bd row between"><span>${I("power")} 「对标拆解」模块已关闭。</span><button class="btn sm" data-go="modules">去功能模块打开</button></div></div>`;
+  const link = on && ST.modules.benchmark.values.link_parse ? `<div class="card"><div class="bd row" style="gap:8px;flex-wrap:wrap"><input id="bv-link" class="in" style="flex:1;min-width:220px" placeholder="粘贴抖音、快手等平台的分享链接（整段分享文字也行）" aria-label="对标视频链接"><button class="btn" data-bv-link ${BV.job ? "disabled" : ""}>${I("link")}下载并拆解</button></div></div>` : "";
+  const off = on ? link : `<div class="card" style="border-color:var(--warn)"><div class="bd row between"><span>${I("power")} 「对标拆解」模块已关闭。</span><button class="btn sm" data-go="modules">去功能模块打开</button></div></div>`;
   const up = BV.uploads.length ? `<div class="card"><div class="bd stack">${BV.uploads.map(u => `<div class="meter"><span class="small" style="width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(u.name)}</span><div class="bar"><i style="width:${u.pct}%"></i></div><span class="small mono">${u.error ? "失败" : u.pct + "%"}</span></div>`).join("")}</div></div>` : "";
   const list = BV.list.map(b => { const st = b.status === "done" ? badge("ok", `${b.sections} 段`) : b.status === "failed" ? badge("bad", "失败") : badge("info", "拆解中");
     return `<button class="qitem" data-bv-open="${b.id}" style="cursor:pointer;width:100%;text-align:left;border:0;background:${b.id === BV.id ? "var(--accent-soft)" : "transparent"}"><span class="ico">${b.cover ? `<img src="${esc(b.cover)}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:6px">` : I("film")}</span><div style="min-width:0"><b style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.name)}</b><p class="small muted">${b.seconds ? b.seconds + "s · " : ""}${new Date(b.created * 1000).toLocaleDateString()}</p></div>${st}</button>`; }).join("");
@@ -170,11 +171,13 @@ function templatePicker() {
 
 /* ---------- events ---------- */
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-bv-open],[data-bv-pick],[data-bv-tab],[data-bv-tpl],[data-bv-del],[data-bv-retry],[data-bv-copy],[data-bv-video],[data-tp-new],[data-tp-edit],[data-tp-del],[data-tp-use]");
+  const t = e.target.closest("[data-bv-open],[data-bv-pick],[data-bv-link],[data-bv-tab],[data-bv-tpl],[data-bv-del],[data-bv-retry],[data-bv-copy],[data-bv-video],[data-tp-new],[data-tp-edit],[data-tp-del],[data-tp-use]");
   if (!t || t.closest(".drawer, .modal")) return;
   const ds = t.dataset;
   try {
     if (ds.bvOpen) { BV.tab = "structure"; return loadBench(ds.bvOpen); }
+    if (ds.bvLink !== undefined) { const text = ($("#bv-link") || {}).value || ""; if (!text.trim()) return toast("先粘贴链接", "link", true);
+      const r = await api("POST", "benchmarks/link", { text }); toast("开始下载，下载完自动拆解", "link"); watchBench(r.job, ""); return render(); }
     if (ds.bvPick !== undefined) { toast("在弹出的窗口里选视频…", "folder-open"); const r = await api("POST", "benchmarks/pick"); if (!r.id) return; BV.id = r.id; BV.tab = "structure"; watchBench(r.job, r.id); return loadBenchList(); }
     if (ds.bvTab) { const el = $("#bv-topic"); if (el) BV.topic = el.value; BV.tab = ds.bvTab; return render(); }
     if (ds.bvTpl !== undefined) { const r = await api("POST", `benchmarks/${BV.id}/template`); BV.templates = null; BV.list = null; loadBenchList(); return toast(`已存为模板「${r.name}」，模板库里可以看到`); }

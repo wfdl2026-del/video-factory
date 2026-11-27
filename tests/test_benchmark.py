@@ -324,6 +324,33 @@ class Api(unittest.TestCase):
         status, _ = self.call("GET", f"/api/benchmarks/{identifier}")
         self.assertEqual(status, 422)
 
+    def test_a_pasted_share_link_is_downloaded_and_taken_apart(self):
+        analysis = {"title": "链接里的视频", "topic": "t", "sections": b.tidy_sections(analysis_reply()["sections"], 9000),
+                    "narration": "", "narration_source": "画面字幕", "caption_style": "", "music": "", "hook": "",
+                    "method": "", "template_name": "", "pace": b.pace([(0, 3000)], 3000, 16), "cuts": [], "read_by": "逐镜头画面"}
+        seen = []
+
+        def fetch(url, folder, progress, limit=0, browser=""):
+            seen.append(url)
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            target = Path(folder) / "7300.mp4"
+            shutil.copyfile(self.clip, target)
+            return target, "同行的爆款"
+        text = "3.84 复制打开抖音，看看【某某理发店的作品】头发少脸圆别剪寸头 https://v.douyin.com/iAbC123x/ Ylp:/ 12/31"
+        with mock.patch.object(b, "download", side_effect=fetch), \
+                mock.patch("workbench.web.environment.require"), \
+                mock.patch.object(b, "analyze", return_value=(analysis, {})):
+            status, reply = self.call("POST", "/api/benchmarks/link", {"text": text})
+            self.assertEqual(status, 200, reply)
+            done = self.wait(reply["job"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(seen, ["https://v.douyin.com/iAbC123x/"])
+        status, view = self.call("GET", f"/api/benchmarks/{done['result']['id']}")
+        self.assertEqual((view["source_url"], view["status"]), ("https://v.douyin.com/iAbC123x/", "done"))
+        status, reply = self.call("POST", "/api/benchmarks/link", {"text": "没有链接的文字"})
+        self.assertEqual(status, 422)
+        self.assertIn("没有找到链接", reply["error"])
+
     def test_a_failed_analysis_says_why_on_the_record(self):
         with mock.patch.object(b, "analyze", side_effect=ValueError("「看素材画面」没有可用的服务")):
             status, reply = self.call("PUT", "/api/benchmarks/upload?name=peer.mp4", raw=self.clip.read_bytes())
@@ -343,6 +370,113 @@ class Api(unittest.TestCase):
             self.wait(started["job"])
         status, project = self.call("GET", f"/api/projects/{started['id']}")
         self.assertEqual(project["template"]["name"], "成品先行")
+
+
+class Links(unittest.TestCase):
+    def test_the_link_inside_a_share_text(self):
+        self.assertEqual(b.link_in("7.92 复制打开快手 https://v.kuaishou.com/2F3abc 看看这个"), "https://v.kuaishou.com/2F3abc")
+        self.assertEqual(b.link_in("https://www.douyin.com/video/7301234567890123456）"), "https://www.douyin.com/video/7301234567890123456")
+        with self.assertRaises(ValueError):
+            b.link_in("复制打开抖音")
+
+    def test_a_login_wall_says_to_upload_the_file(self):
+        class DownloadError(Exception):
+            pass
+
+        class Loader:
+            def __init__(self, settings):
+                self.settings = settings
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download):
+                raise DownloadError("ERROR: [Douyin] 7301: Fresh cookies (not necessarily logged in) are needed")
+        fake = mock.Mock(YoutubeDL=Loader)
+        fake.utils.DownloadError = DownloadError
+        with mock.patch.dict(sys.modules, {"yt_dlp": fake}), tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError) as caught:
+                b.download("https://v.douyin.com/x/", folder, lambda note: None)
+        self.assertIn("平台要求登录", str(caught.exception))
+
+    def test_a_downloaded_file_comes_back_with_its_title(self):
+        class Loader:
+            def __init__(self, settings):
+                self.folder = Path(settings["outtmpl"]).parent
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download):
+                (self.folder / "123.mp4").write_bytes(b"video")
+                return {"id": "123", "ext": "mp4", "title": "头发少脸圆别剪寸头 #理发"}
+
+            def prepare_filename(self, info):
+                return str(self.folder / "123.mp4")
+        fake = mock.Mock(YoutubeDL=Loader)
+        with mock.patch.dict(sys.modules, {"yt_dlp": fake}), tempfile.TemporaryDirectory() as folder:
+            path, title = b.download("https://v.douyin.com/x/", folder, lambda note: None)
+            self.assertEqual((path.name, title), ("123.mp4", "头发少脸圆别剪寸头 #理发"))
+
+
+class Transcribe(unittest.TestCase):
+    """语音转文字 through an OpenAI-compatible transcription endpoint (硅基流动 SenseVoice, Whisper)."""
+
+    def test_audio_goes_up_as_a_file_and_the_text_comes_back(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from workbench import ai
+        got = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                got["path"] = self.path
+                got["auth"] = self.headers["Authorization"]
+                got["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                data = json.dumps({"text": "头发少、脸圆的男生，别再剪寸头了！"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        provider = {"id": "sf", "name": "硅基流动", "kind": "openai", "base": f"http://127.0.0.1:{server.server_port}/v1",
+                    "model": "FunAudioLLM/SenseVoiceSmall"}
+        router = ai.Router({"asr": [(provider, "sk-test")]})
+        with tempfile.TemporaryDirectory() as folder:
+            audio = Path(folder) / "audio.mp3"
+            audio.write_bytes(b"ID3fake-audio")
+            reply = json.loads(router.ask_media("asr", Path(folder), b.ASR_SCHEMA, b.ASR_PROMPT, audio, "audio/mp3"))
+        server.server_close()
+        self.assertEqual(reply["text"], "头发少、脸圆的男生，别再剪寸头了！")
+        self.assertEqual((got["path"], got["auth"]), ("/v1/audio/transcriptions", "Bearer sk-test"))
+        self.assertIn(b'name="model"\r\n\r\nFunAudioLLM/SenseVoiceSmall', got["body"])
+        self.assertIn(b"ID3fake-audio", got["body"])
+        self.assertEqual(router.summary()[0]["used"], {"硅基流动": 1})
+
+    def test_a_chat_only_service_cannot_watch_a_whole_video(self):
+        from workbench import ai
+        router = ai.Router({"video": [({"id": "ds", "name": "DeepSeek", "kind": "openai", "base": "x", "model": "m"}, "k")]})
+        with self.assertRaises(ValueError) as caught:
+            router.ask_media("video", Path("."), b.ASR_SCHEMA, "", Path("x.mp4"), "video/mp4")
+        self.assertIn("不能直接看整段视频", str(caught.exception))
+
+    def test_each_capability_uses_a_model_that_can_do_it(self):
+        from workbench.web.settings import for_capability
+        provider = {"id": "sf", "kind": "openai", "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+                    "models": ["Qwen/Qwen2.5-VL-72B-Instruct", "FunAudioLLM/SenseVoiceSmall"],
+                    "model_caps": {"Qwen/Qwen2.5-VL-72B-Instruct": ["see", "write"], "FunAudioLLM/SenseVoiceSmall": ["asr"]}}
+        self.assertEqual(for_capability(provider, "asr")["model"], "FunAudioLLM/SenseVoiceSmall")
+        self.assertEqual(for_capability(provider, "see")["model"], "Qwen/Qwen2.5-VL-72B-Instruct")
+        self.assertIs(for_capability({"model": "m"}, "asr")["model"], "m")
 
 
 if __name__ == "__main__":

@@ -298,7 +298,87 @@ def save_benchmark(record):
     return record
 
 
-def new_benchmark(source, name="", move=False):
+LINK = re.compile(r"https?://[^\s，。！？“”'\"<>]+")
+
+
+def link_in(text):
+    """The first web address in a pasted share text (抖音、快手 share texts wrap the link in other words)."""
+    match = LINK.search(str(text or ""))
+    if not match:
+        raise ValueError("没有找到链接。把平台里「分享 → 复制链接」得到的整段文字粘贴进来就行。")
+    return match[0].rstrip(".,;)）】")
+
+
+class QuietLog:
+    """yt-dlp writes progress and errors to the console; the job log gets the progress, errors come as exceptions."""
+    def debug(self, message):
+        pass
+
+    info = warning = error = debug
+
+
+def download(url, folder, progress, limit=2 * 1024 ** 3, browser=""):
+    """A video from a platform link, with yt-dlp, into folder. Returns (path, title).
+
+    Platforms change their pages and often ask for a login; when that happens the error says to save the video
+    (or record the screen) and upload the file instead."""
+    try:
+        import yt_dlp
+    except ImportError:
+        raise ValueError("缺少链接下载组件，到「运行环境」里一键安装「链接下载组件」后再试。") from None
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    state = {"last": 0}
+
+    def hook(status):
+        if status.get("status") == "downloading":
+            total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+            done = status.get("downloaded_bytes") or 0
+            percent = int(done * 100 / total) if total else 0
+            if percent >= state["last"] + 10:
+                state["last"] = percent
+                progress(f"正在下载对标视频… {percent}%")
+    settings = {"outtmpl": str(folder / "%(id)s.%(ext)s"), "format": "best[ext=mp4]/bv*+ba/best",
+                "merge_output_format": "mp4", "noplaylist": True, "quiet": True, "no_warnings": True,
+                "max_filesize": limit, "progress_hooks": [hook], "socket_timeout": 30, "retries": 2,
+                "noprogress": True, "logger": QuietLog()}
+    if browser:
+        # The person's own sign-in in that browser on this computer (yt-dlp's --cookies-from-browser).
+        settings["cookiesfrombrowser"] = (browser,)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        settings["ffmpeg_location"] = str(Path(ffmpeg).parent)
+    progress("正在解析链接…")
+    try:
+        with yt_dlp.YoutubeDL(settings) as loader:
+            info = loader.extract_info(url, download=True)
+            if info.get("_type") == "playlist":
+                raise ValueError("这是一个合集或主页链接，请打开单条视频再复制链接。")
+            path = Path(loader.prepare_filename(info))
+    except yt_dlp.utils.DownloadError as error:
+        text = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
+        if browser and re.search(r"could not (find|copy|decrypt)|cookie database|failed to decrypt", text, re.I):
+            raise ValueError(f"读不到 {browser} 浏览器的登录状态（浏览器开着时可能被锁住，或新版加密读不了）。"
+                             "关掉浏览器再试，或换一个浏览器，或改为上传文件。") from None
+        if re.search(r"cookie|login|log in|sign in|登录|fresh cookies", text, re.I):
+            raise ValueError("平台要求登录才能下载这条视频。可以在「功能模块 → 对标拆解」里选一个已登录该平台的浏览器再试；"
+                             "或在手机上保存视频（或录屏）后，用「上传对标视频」上传文件。") from None
+        if re.search(r"Unsupported URL|不支持", text, re.I):
+            raise ValueError("这个链接不是能识别的视频页面。请复制单条视频的分享链接，或直接上传视频文件。") from None
+        raise ValueError("链接下载失败：" + text.replace("ERROR: ", "").splitlines()[0][:160]
+                         + "。可以改为保存视频后上传文件。") from None
+    if path.suffix.lower() not in VIDEO_TYPES:
+        merged = path.with_suffix(".mp4")
+        path = merged if merged.is_file() else path
+    if not path.is_file():
+        found = sorted(folder.glob("*.mp4"))
+        if not found:
+            raise ValueError("下载结束了，但没有得到视频文件。可以改为保存视频后上传文件。")
+        path = found[0]
+    return path, clean(info.get("title") or "", 40)
+
+
+def new_benchmark(source, name="", move=False, source_url=""):
     """A benchmark record for a video file, copied into the benchmark's own folder (an upload is moved there)."""
     source = Path(source)
     if source.suffix.lower() not in VIDEO_TYPES:
@@ -313,6 +393,8 @@ def new_benchmark(source, name="", move=False):
         shutil.copy2(source, target)
     record = {"id": identifier, "name": clean(name or source.stem, 40), "video": str(target), "kept": True,
               "created": time.time(), "status": "waiting", "error": "", "analysis": None, "frames": []}
+    if source_url:
+        record["source_url"] = source_url
     return save_benchmark(record)
 
 

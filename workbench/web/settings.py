@@ -67,6 +67,17 @@ def field_value(field, value):
     return clean_text(value, limit, f"「{label}」")
 
 
+def for_capability(provider, need):
+    """The service as one capability uses it: a service added with several models (a chat model and a
+    transcription model under one Key) answers each capability with a model that can do it."""
+    models = provider.get("model_caps") or {}
+    chosen = provider.get("model", "")
+    if not models or need in models.get(chosen, [need]):
+        return provider
+    fitting = next((model for model, caps in models.items() if need in caps), "")
+    return {**provider, "model": fitting} if fitting else provider
+
+
 class Settings:
     def __init__(self, path, keys):
         self.path = Path(path)
@@ -147,7 +158,8 @@ class Settings:
         """Enabled services for a capability, primary first."""
         data = self.raw()
         providers = {item["id"]: item for item in data["providers"] if item.get("enabled")}
-        return [providers[item] for item in data["routes"].get(capability, []) if item in providers]
+        need = catalog.ROUTE_NEEDS.get(capability, capability)
+        return [for_capability(providers[item], need) for item in data["routes"].get(capability, []) if item in providers]
 
     # ---------- changes ----------
     def set_routes(self, routes):
