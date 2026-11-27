@@ -494,6 +494,7 @@ async function ping() {
 }
 setInterval(ping, 60000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
+window.addEventListener("focus", ping);     // brought to the front by a second start: catch up with a restarted service
 async function quit() {
   if (!confirm("退出后这个窗口里的页面就不能用了，要用时再从开始菜单打开「视频工作台」。确定退出？")) return;
   try { await api("POST", "shutdown", {}); serviceGone("工作台已退出，可以关掉这个窗口了。"); } catch (e) { fail(e); }

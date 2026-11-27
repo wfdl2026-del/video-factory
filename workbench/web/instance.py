@@ -12,6 +12,7 @@ touch for IDLE seconds and no task is running (the page checks in every minute w
 
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -25,6 +26,8 @@ RUNNING = p.STATE / "console-running.json"
 LOG = p.STATE / "console.log"
 IDLE = 10 * 60
 BUSY = 3     # exit code of --stop when the console has a task in progress
+EXIT_WAIT = 20       # seconds --stop waits for the console's process to exit after its port closed
+LEFTOVER_WAIT = 10   # seconds --stop gives other programs from this runtime before ending them
 
 
 def release():
@@ -107,19 +110,161 @@ def wait_gone(port, seconds=20):
     return False
 
 
-def stop_here(force=False):
-    """`launch.pyw --stop`, used before uninstalling: stop the console when it runs from this folder.
+# ---------- processes ----------
+def kernel32():
+    """kernel32 with the handle types declared (ctypes would otherwise cut 64-bit handles to int)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    k.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    return k
 
-    0 when nothing from here is running (any more), BUSY when it has a task in progress."""
-    running = find()
-    if not running or not same_folder(running.get("root", ""), p.ROOT):
-        return 0
+
+def alive(pid):
+    if os.name == "nt":
+        k = kernel32()
+        handle = k.OpenProcess(0x00100000 | 0x1000, False, int(pid))     # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            return k.WaitForSingleObject(handle, 0) == 0x102     # WAIT_TIMEOUT: still running
+        finally:
+            k.CloseHandle(handle)
     try:
-        if not request_stop(running["port"], force):
-            return BUSY
-    except (OSError, ValueError):
-        return 0 if wait_gone(running["port"], 1) else 1
-    return 0 if wait_gone(running["port"]) else 1
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:     # a zombie has exited and holds no files
+        return Path(f"/proc/{int(pid)}/stat").read_text().split(") ", 1)[1][0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def terminate(pid):
+    if os.name == "nt":
+        k = kernel32()
+        handle = k.OpenProcess(0x0001, False, int(pid))     # PROCESS_TERMINATE
+        if handle:
+            k.TerminateProcess(handle, 1)
+            k.CloseHandle(handle)
+        return
+    import signal
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def wait_exit(pids, seconds):
+    """Wait until none of pids is running; returns the ones still running after `seconds`."""
+    deadline = time.monotonic() + seconds
+    left = [pid for pid in pids if alive(pid)]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left = [pid for pid in left if alive(pid)]
+    return left
+
+
+def processes_from(folder):
+    """[(pid, executable)] of processes whose program file is inside folder (not this process)."""
+    found = []
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+        k = kernel32()
+        snapshot = k.CreateToolhelp32Snapshot(0x2, 0)     # TH32CS_SNAPPROCESS
+        if snapshot in (None, wintypes.HANDLE(-1).value):
+            return found
+        pids = []
+        try:
+            entry = Entry()
+            entry.dwSize = ctypes.sizeof(Entry)
+            more = k.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                pids.append(entry.th32ProcessID)
+                more = k.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            k.CloseHandle(snapshot)
+        for pid in pids:
+            handle = k.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                continue
+            try:
+                size = wintypes.DWORD(1024)
+                name = ctypes.create_unicode_buffer(1024)
+                if k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                    found.append((pid, name.value))
+            finally:
+                k.CloseHandle(handle)
+    else:
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                found.append((int(entry.name), os.readlink(entry / "exe")))
+            except (OSError, ValueError):
+                continue
+    folder = os.path.normcase(os.path.abspath(str(folder))) + os.sep
+    return [(pid, exe) for pid, exe in found
+            if pid != os.getpid() and os.path.normcase(os.path.abspath(exe)).startswith(folder) and alive(pid)]
+
+
+def note(message):
+    """A line in console.log (kept in the data folder, so it survives uninstalling)."""
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as out:
+            out.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+
+
+def stop_here(force=False, runtime=None):
+    """`launch.pyw --stop`, run by the installer before replacing or removing this folder.
+
+    Stops the console when it runs from this folder, then waits until its process has really exited: the port closes
+    before the process ends, and until it ends its DLLs (runtime\\DLLs\\libcrypto-3-x64.dll and the rest) cannot be
+    deleted. Any other process still running a program from this folder's runtime (a file-picker window, a leftover
+    helper) is named in console.log, given a few seconds, then ended.
+
+    0 when nothing from here is running any more, BUSY when the console has a task in progress (nothing is stopped)."""
+    runtime = Path(runtime or p.ROOT / "runtime")
+    running = find()
+    if running and same_folder(running.get("root", ""), p.ROOT):
+        try:
+            if not request_stop(running["port"], force):
+                note(f"卸载/安装前停止工作台：还有任务在进行，没有停止（{p.ROOT}）。")
+                return BUSY
+        except (OSError, ValueError) as error:
+            note(f"卸载/安装前停止工作台：请求停止没成功（{error}），继续检查进程。")
+        wait_gone(running["port"])
+        if wait_exit([running["pid"]], EXIT_WAIT):
+            note(f"工作台进程 {running['pid']} 停止服务后 {EXIT_WAIT} 秒仍没退出，结束它。")
+            terminate(running["pid"])
+            wait_exit([running["pid"]], 5)
+    others = processes_from(runtime)
+    if others:
+        note("卸载/安装前仍在运行这个安装目录里的程序：" + "；".join(f"{pid} {exe}" for pid, exe in others))
+        left = wait_exit([pid for pid, _ in others], LEFTOVER_WAIT)
+        for pid in left:
+            terminate(pid)
+        if wait_exit(left, 5):
+            note("这些进程没能结束：" + "、".join(map(str, left)))
+            return 1
+    return 0
 
 
 # ---------- started from the shortcut ----------
@@ -167,7 +312,7 @@ def stop_when_idle(console, stop, idle=IDLE, every=30):
         while True:
             time.sleep(every)
             if not console.jobs.running() and console.watch.idle_for() >= idle:
-                print(time.strftime("%Y-%m-%d %H:%M:%S ") + f"{idle // 60} 分钟没有打开的页面，也没有任务，工作台自动停止。")
+                print(time.strftime("%Y-%m-%d %H:%M:%S ") + f"{max(1, round(idle / 60))} 分钟没有打开的页面，也没有任务，工作台自动停止。")
                 stop()
                 return
     thread = threading.Thread(target=loop, name="idle-stop", daemon=True)

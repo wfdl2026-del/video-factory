@@ -59,11 +59,14 @@ Section "安装视频工作台"
   Call StopConsole
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}\*"
-  DetailPrint "正在准备 FFmpeg 和 FFprobe，首次安装需要联网。"
-  nsExec::ExecToLog /TIMEOUT=120000 '"$INSTDIR\runtime\python.exe" -I -X utf8 -u "$INSTDIR\install_ffmpeg.py"'
+  DetailPrint "正在准备 FFmpeg 和 FFprobe（约 105 MB）。已装过其他版本时直接复用，否则联网下载，最多等 20 分钟。"
+  ; install_ffmpeg.py keeps its own limits (connect 45 s, no data 45 s, 20 minutes in all) and writes
+  ; install-ffmpeg.log; this timeout is only a backstop above them.
+  nsExec::ExecToLog /TIMEOUT=1800000 '"$INSTDIR\runtime\python.exe" -I -X utf8 -u "$INSTDIR\install_ffmpeg.py" --archive-folder "$EXEDIR"'
   Pop $0
   ${If} $0 != "0"
-    MessageBox MB_ICONSTOP "FFmpeg 安装未完成。请检查网络后重新运行本安装程序。" /SD IDOK
+    DetailPrint "FFmpeg 步骤结果：$0，记录在 $INSTDIR\install-ffmpeg.log"
+    MessageBox MB_ICONSTOP "FFmpeg 没有准备好，安装未完成。$\r$\n$\r$\n过程记录在：$\r$\n$INSTDIR\install-ffmpeg.log$\r$\n$\r$\n网络慢时可以先用浏览器下载 ffmpeg-8.1.2-essentials_build.zip（GitHub GyanD/codexffmpeg 的 8.1.2 版本），放在本安装程序同一个文件夹里，再运行一次安装程序；已下载的部分也会接着下。" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}
@@ -85,10 +88,23 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\视频工作台\视频工作台 ${VERSION}.lnk"
   RMDir "$SMPROGRAMS\视频工作台"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoWorkbench-${VERSION}"
+  ; launch.pyw --stop has waited for the console's process to exit; a file can still be held for a moment by the
+  ; system (antivirus scan), so try again for up to 10 seconds before leaving it.
+  StrCpy $1 0
+  remove_runtime:
   RMDir /r "$INSTDIR\runtime"
+  IfFileExists "$INSTDIR\runtime\*.*" 0 runtime_removed
+  IntOp $1 $1 + 1
+  IntCmp $1 10 runtime_left
+  Sleep 1000
+  Goto remove_runtime
+  runtime_left:
+  DetailPrint "安装目录里还有文件被占用，没能全部删除：$INSTDIR\runtime"
+  runtime_removed:
   RMDir /r "$INSTDIR\workbench"
   Delete "$INSTDIR\launch.pyw"
   Delete "$INSTDIR\install_ffmpeg.py"
+  Delete "$INSTDIR\install-ffmpeg.log"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\requirements.txt"
   Delete "$INSTDIR\.release"

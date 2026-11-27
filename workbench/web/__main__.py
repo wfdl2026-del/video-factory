@@ -33,7 +33,57 @@ def edge():
     return None
 
 
-def open_window(url):
+TITLE = "视频工作台"     # the page's <title>, which Edge shows as the app window's title
+
+
+def workbench_windows():
+    """Handles of open Edge windows showing the workbench page (Windows only)."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(handle, _):
+        if user32.IsWindowVisible(handle):
+            title = ctypes.create_unicode_buffer(256)
+            kind = ctypes.create_unicode_buffer(64)
+            user32.GetWindowTextW(handle, title, 256)
+            user32.GetClassNameW(handle, kind, 64)
+            # The app window's title is the page title; a normal Edge window adds " - 个人 - Microsoft Edge" and the like.
+            if kind.value == "Chrome_WidgetWin_1" and (title.value == TITLE or title.value.startswith(TITLE + " - ")):
+                found.append(handle)
+        return True
+
+    user32.EnumWindows(each, 0)
+    return found
+
+
+def focus_window():
+    """Bring an open workbench window to the front. False when there is none (it was closed)."""
+    windows = workbench_windows()
+    if not windows:
+        return False
+    import ctypes
+    user32 = ctypes.windll.user32
+    handle = windows[0]
+    if user32.IsIconic(handle):
+        user32.ShowWindow(handle, 9)     # SW_RESTORE
+    user32.SetForegroundWindow(handle)
+    if user32.GetForegroundWindow() != handle:
+        user32.SwitchToThisWindow(handle, True)     # when Windows refuses SetForegroundWindow, this still raises it
+    return True
+
+
+def open_window(url, reuse=True):
+    """Show the workbench: the window that is already open, else a new Edge app window (another browser elsewhere).
+
+    reuse=False when this console could not get its usual port: an open window points at the old address."""
+    if reuse and focus_window():
+        print("已把打开着的工作台窗口切到前面。", flush=True)
+        return
     browser = edge() if os.name == "nt" else None
     if browser:
         subprocess.Popen([browser, f"--app={url}", "--window-size=1360,880"])
@@ -93,7 +143,7 @@ def serve(args):
     else:
         print(f"视频工作台已启动：{url}（关闭这个窗口即停止）", flush=True)
     if show:
-        open_window(url)
+        open_window(url, reuse=console.port == port)     # an open window (showing 「已经停止」) reloads itself on focus
     try:
         server.serve_forever()
     except KeyboardInterrupt:

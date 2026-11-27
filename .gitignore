@@ -5,3 +5,5 @@ __pycache__/
 /.venv/
 .env
 .env.*
+/installer/install-ffmpeg.log
+/installer/runtime/

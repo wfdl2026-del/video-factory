@@ -1,12 +1,17 @@
 """Install and release: one console per user, stopping it, stopping by itself, the packages. Runs on any system."""
 
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -213,6 +218,277 @@ class Packages(unittest.TestCase):
         self.assertLess(install.index("Call StopConsole"), install.index("File /r"))
         uninstall = script[script.index('Section "Uninstall"'):]
         self.assertLess(uninstall.index("Call un.StopConsole"), uninstall.index("RMDir /r"))
+
+
+sys.path.insert(0, str(ROOT / "installer"))
+import install_ffmpeg as ff  # noqa: E402
+
+
+class Archive(BaseHTTPRequestHandler):
+    """Serves a stand-in FFmpeg archive in the ways a store's network can behave. Path = behaviour."""
+
+    data = b""
+    requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        type(self).requests.append((self.path, self.headers.get("Range")))
+        data, start = type(self).data, 0
+        if self.path == "/missing":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if self.path == "/bad":
+            data = bytes(len(data))
+        match = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or "")
+        if match and self.path != "/norange":
+            start = int(match[1])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(data) - start))
+        self.end_headers()
+        body = data[start:]
+        first = start == 0
+        try:
+            if self.path == "/cut" and first:          # the connection drops half way
+                self.wfile.write(body[:len(body) // 2])
+                return
+            if self.path == "/stall" and first:        # half arrives, then nothing
+                self.wfile.write(body[:len(body) // 2])
+                self.wfile.flush()
+                time.sleep(4)
+                return
+            if self.path == "/slow":                   # a trickle: never silent long enough to time out
+                for at in range(0, len(body), 1024):
+                    self.wfile.write(body[at:at + 1024])
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                return
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class FFmpegStep(unittest.TestCase):
+    """installer/install_ffmpeg.py with a small stand-in archive and short limits."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Archive)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(dir=HOME))
+        contents = {"bin/ffmpeg.exe": os.urandom(150_000), "bin/ffprobe.exe": os.urandom(150_000), "LICENSE": b"GPL", "README.txt": b"readme"}
+        self.contents = contents
+        archive = self.folder / "made.zip"
+        with ZipFile(archive, "w") as package:
+            for name, data in contents.items():
+                package.writestr(f"{ff.ARCHIVE}/{name}", data)
+        Archive.data = archive.read_bytes()
+        Archive.requests = []
+        self.lines = []
+        for name, value in {"SHA256": hashlib.sha256(Archive.data).hexdigest(), "ARCHIVE_BYTES": len(Archive.data),
+                            "FILES": {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()},
+                            "CHUNK": 8192, "CONNECT": 1, "STALL": 1, "ATTEMPTS": 3, "DEADLINE": 30, "JUDGE_AFTER": 0.5,
+                            "REPORT_EVERY": 0.2, "RETRY_PAUSE": 0, "LOG_FILE": self.folder / "install-ffmpeg.log",
+                            "say": self.lines.append}.items():
+            patcher = mock.patch.object(ff, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.target = self.folder / "runtime" / "ffmpeg"
+
+    def install(self, path, **kwargs):
+        with mock.patch.object(ff, "URLS", (self.base + path,)), mock.patch.object(Path, "home", return_value=self.folder):
+            return ff.install(self.target, copies=kwargs.pop("copies", []), **kwargs)
+
+    def installed(self):
+        return all((self.target / name).read_bytes() == data for name, data in self.contents.items())
+
+    def logged(self):
+        return ff.LOG_FILE.read_text(encoding="utf-8")
+
+    def test_a_dropped_connection_resumes_where_it_stopped(self):
+        self.assertEqual(self.install("/cut"), "downloaded")
+        self.assertTrue(self.installed())
+        self.assertEqual([r for _, r in Archive.requests][0], None)
+        self.assertRegex(Archive.requests[1][1], r"^bytes=[1-9]\d*-$")
+        self.assertIn("Connected: HTTP 206", self.logged())
+        self.assertFalse(list(self.target.parent.glob("*.part")), "the partial file is cleaned up")
+
+    def test_no_data_ends_the_attempt_and_the_next_one_resumes(self):
+        started = time.monotonic()
+        self.assertEqual(self.install("/stall"), "downloaded")
+        self.assertLess(time.monotonic() - started, 4, "waited for the stalled connection instead of giving up")
+        self.assertIn("no data for 1 s", self.logged())
+        self.assertTrue(self.installed())
+
+    def test_a_connection_that_never_answers_has_a_time_limit(self):
+        # Name lookup can hang where the socket timeout does not reach; the watcher still gives up.
+        hang = lambda request, timeout: time.sleep(30)  # noqa: E731
+        started = time.monotonic()
+        with self.assertRaises(ff.Failed) as failed:
+            ff.download(self.folder / "x.part", urls=("https://example.invalid/x",), opener=hang)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertIn("1 秒内没连上", str(failed.exception))
+        self.assertEqual(self.logged().count("no response within 1 s"), 3)
+
+    def test_a_trickle_gives_up_early_with_the_speed(self):
+        with mock.patch.object(ff, "DEADLINE", 2):
+            started = time.monotonic()
+            with self.assertRaises(ff.Failed) as failed:
+                self.install("/slow")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("网速太慢", str(failed.exception))
+        self.assertIn("KB/s", self.logged())
+        self.assertTrue(any("FFmpeg download:" in line for line in self.lines), "no progress lines")
+
+    def test_a_server_that_ignores_range_starts_over(self):
+        part = self.target.parent / f"ffmpeg-{ff.SHA256[:12]}.zip.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"x" * 1000)     # left from an earlier run
+        self.assertEqual(self.install("/norange"), "downloaded")
+        self.assertTrue(self.installed())
+
+    def test_a_wrong_file_is_refused_and_removed(self):
+        with self.assertRaises(ff.Failed) as failed:
+            self.install("/bad")
+        self.assertIn("SHA-256", str(failed.exception))
+        self.assertFalse(list(self.target.parent.glob("*.part")))
+        self.assertFalse((self.target / "bin" / "ffmpeg.exe").exists())
+
+    def test_a_missing_file_fails_with_the_reason(self):
+        with self.assertRaises(ff.Failed) as failed:
+            self.install("/missing")
+        self.assertIn("HTTP 404", str(failed.exception))
+
+    def test_the_same_build_elsewhere_on_this_computer_is_copied_not_downloaded(self):
+        other = self.folder / "v0.0.1" / "runtime" / "ffmpeg"
+        for name, data in self.contents.items():
+            (other / name).parent.mkdir(parents=True, exist_ok=True)
+            (other / name).write_bytes(data)
+        tampered = self.folder / "tampered"
+        shutil.copytree(other, tampered)
+        (tampered / "bin" / "ffmpeg.exe").write_bytes(b"not ffmpeg")
+        self.assertEqual(self.install("/missing", copies=[tampered, other]), "copied")
+        self.assertTrue(self.installed())
+        self.assertEqual(Archive.requests, [], "downloaded although a copy was there")
+        self.assertEqual(self.install("/missing", copies=[]), "already")
+
+    def test_the_archive_next_to_the_setup_is_used_after_checking(self):
+        beside = self.folder / "setup"
+        beside.mkdir()
+        (beside / f"{ff.ARCHIVE}.zip").write_bytes(Archive.data)
+        self.assertEqual(self.install("/missing", archive_folders=[beside]), "archive")
+        self.assertTrue(self.installed())
+        self.assertEqual(Archive.requests, [])
+
+    def test_upgrades_look_in_other_installed_versions(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.folder)}):
+            copies = ff.default_copies(self.folder / "Programs" / "VideoWorkbench" / "v2" / "runtime" / "ffmpeg")
+        self.assertIn(self.folder / "VideoWorkbench" / ".workbench" / "runtime" / "ffmpeg", copies)
+        (self.folder / "Programs" / "VideoWorkbench" / "v1" / "runtime" / "ffmpeg").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.folder)}):
+            copies = ff.default_copies(self.folder / "Programs" / "VideoWorkbench" / "v2" / "runtime" / "ffmpeg")
+        self.assertIn(self.folder / "Programs" / "VideoWorkbench" / "v1" / "runtime" / "ffmpeg", copies)
+
+    def test_the_installer_passes_its_folder_and_keeps_a_backstop_timeout(self):
+        script = (ROOT / "installer" / "setup.nsi").read_text(encoding="utf-8")
+        line = next(line for line in script.splitlines() if "install_ffmpeg.py" in line and "nsExec" in line)
+        self.assertIn('--archive-folder "$EXEDIR"', line)
+        self.assertGreater(int(re.search(r"/TIMEOUT=(\d+)", line)[1]) / 1000, ff.DEADLINE + 5 * 60 if ff.DEADLINE > 60 else 25 * 60)
+        self.assertIn("install-ffmpeg.log", script)
+
+
+class StopForUninstall(unittest.TestCase):
+    """launch.pyw --stop returns only when nothing from the folder holds its files."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(dir=HOME))
+        self.addCleanup(lambda: instance.RUNNING.unlink(missing_ok=True))
+
+    def test_waits_until_the_console_process_has_exited(self):
+        child = subprocess.Popen([sys.executable, "-c", textwrap.dedent(f"""
+            import sys, time
+            sys.path.insert(0, {str(ROOT)!r})
+            from pathlib import Path
+            from workbench.web import instance
+            from workbench.web.keystore import FileStore
+            from workbench.web.server import Console, make_server
+            from workbench.web.settings import Settings
+            folder = Path({str(self.folder)!r})
+            console = Console(Settings(folder / "console.json", FileStore(folder / "keys.json")))
+            server = make_server(console)
+            instance.record(console.port)
+            print(console.port, flush=True)
+            server.serve_forever()
+            server.server_close()
+            time.sleep(2)     # the port is closed but the process (and its DLLs) is still there
+        """)], stdout=subprocess.PIPE, text=True, env={**os.environ, "VIDEO_WORKBENCH_HOME": HOME})
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        port = int(child.stdout.readline())
+        self.assertTrue(instance.probe(port))
+        self.assertEqual(instance.stop_here(runtime=self.folder / "empty"), 0)
+        self.assertIsNotNone(child.poll(), "--stop returned while the console process was still running")
+
+    def test_other_programs_from_the_runtime_are_named_and_ended(self):
+        runtime = self.folder / "runtime"
+        runtime.mkdir()
+        if os.name == "nt":
+            program = runtime / "PING.EXE"
+            shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE", program)
+            args = [str(program), "-n", "60", "127.0.0.1"]
+        else:
+            program = runtime / "sleep"
+            shutil.copy2(shutil.which("sleep"), program)
+            args = [str(program), "60"]
+        child = subprocess.Popen(args, stdout=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        time.sleep(0.3)
+        self.assertIn(child.pid, [pid for pid, _ in instance.processes_from(runtime)])
+        with mock.patch.object(instance, "find", return_value=None), mock.patch.object(instance, "LEFTOVER_WAIT", 0.5):
+            self.assertEqual(instance.stop_here(runtime=runtime), 0)
+        self.assertIsNotNone(child.poll())
+        self.assertIn(str(child.pid), instance.LOG.read_text(encoding="utf-8"))
+
+    def test_a_busy_console_is_left_running(self):
+        with mock.patch.object(instance, "find", return_value={"port": 1, "pid": 1, "root": str(p.ROOT)}), \
+                mock.patch.object(instance, "request_stop", return_value=False), \
+                mock.patch.object(instance, "processes_from") as sweep:
+            self.assertEqual(instance.stop_here(), instance.BUSY)
+        sweep.assert_not_called()
+
+
+class OneWindow(unittest.TestCase):
+    def test_an_open_window_is_brought_forward_instead_of_opening_another(self):
+        with mock.patch.object(start, "focus_window", return_value=True), mock.patch.object(start.subprocess, "Popen") as popen, \
+                mock.patch.object(start.webbrowser, "open") as browser, mock.patch("builtins.print"):
+            start.open_window("http://127.0.0.1:8765/")
+        popen.assert_not_called()
+        browser.assert_not_called()
+
+    def test_a_closed_window_is_opened_again(self):
+        with mock.patch.object(start, "focus_window", return_value=False), mock.patch.object(start, "edge", return_value="msedge"), \
+                mock.patch.object(start.os, "name", "nt"), mock.patch.object(start.subprocess, "Popen") as popen:
+            start.open_window("http://127.0.0.1:8765/")
+        self.assertEqual(popen.call_args[0][0][:2], ["msedge", "--app=http://127.0.0.1:8765/"])
+
+    def test_on_another_port_a_new_window_is_opened(self):
+        with mock.patch.object(start, "focus_window", return_value=True) as focus, mock.patch.object(start.webbrowser, "open") as browser:
+            start.open_window("http://127.0.0.1:50000/", reuse=False)
+        focus.assert_not_called()
+        browser.assert_called_once()
 
 
 if __name__ == "__main__":

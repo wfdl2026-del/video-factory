@@ -193,17 +193,25 @@ def install_python(packages, job):
 
 
 def install_ffmpeg(job):
-    sys.path.insert(0, str(p.ROOT / "installer"))
+    """The installer's FFmpeg step (installer/install_ffmpeg.py from source, install_ffmpeg.py next to launch.pyw when
+    installed), with its progress on the job and its log in the data folder."""
+    folder = next((folder for folder in (p.ROOT / "installer", p.ROOT) if (folder / "install_ffmpeg.py").is_file()), None)
+    if folder is None:
+        raise ValueError("找不到 FFmpeg 安装脚本，请重新安装工作台。")
+    sys.path.insert(0, str(folder))
     try:
         import install_ffmpeg
     finally:
         sys.path.pop(0)
-    original = install_ffmpeg.log
-    install_ffmpeg.log = lambda message: job.progress(message)
+    original = install_ffmpeg.say, install_ffmpeg.LOG_FILE
+    install_ffmpeg.say = lambda message: job.progress(message)
+    install_ffmpeg.LOG_FILE = p.STATE / "install-ffmpeg.log"
     try:
         install_ffmpeg.install(FFMPEG)
+    except install_ffmpeg.Failed as error:
+        raise ValueError(f"{error} 详细记录在 {install_ffmpeg.LOG_FILE}。") from None
     finally:
-        install_ffmpeg.log = original
+        install_ffmpeg.say, install_ffmpeg.LOG_FILE = original
 
 
 def install_node(job):
