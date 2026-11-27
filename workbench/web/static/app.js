@@ -151,24 +151,24 @@ AFTER.models = () => {
 /* add service: paste → detect → models → add */
 const AP = {};
 function addProvider() {
-  Object.assign(AP, { text: "", preset: "", base: "", key: "", keyHint: "", keyFound: false, name: "", by: "", choose: [], models: null, picked: new Set(), caps: {}, busy: "" });
+  Object.assign(AP, { text: "", preset: "", base: "", key: "", keyHint: "", keyFound: false, name: "", by: "", choose: [], others: [], refused: "", models: null, picked: new Set(), caps: {}, q: "", filter: "all", busy: "" });
   openModal("apmodal", "添加服务"); drawAP();
 }
 function presetById(id) { return ST.catalog.presets.find(x => x.id === id); }
 function drawAP() {
   const box = $("#apmodal .bd"); if (!box) return;
   const pr = presetById(AP.preset);
-  const chips = ST.catalog.presets.map(x => `<button class="btn sm ${AP.preset === x.id ? "dark" : ""}" ${AP.choose.includes(x.id) && !AP.preset ? 'style="border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)"' : ""} data-preset="${x.id}"><span class="logo2" style="background:${x.color};width:18px;height:18px;border-radius:5px;font-size:9px">${esc(x.abbr)}</span>${esc(x.name)}</button>`).join("");
+  const glow = x => (AP.choose.includes(x.id) && !AP.preset) || (AP.refused && AP.others.includes(x.id));
+  const chips = ST.catalog.presets.map(x => `<button class="btn sm ${AP.preset === x.id ? "dark" : ""}" ${glow(x) ? 'style="border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)"' : ""} data-preset="${x.id}"><span class="logo2" style="background:${x.color};width:18px;height:18px;border-radius:5px;font-size:9px">${esc(x.abbr)}</span>${esc(x.name)}</button>`).join("");
   let models = "";
-  if (AP.models) models = AP.models.length ? `<div class="stack" id="apmodels"><div class="row between"><b>这个 Key 可用的模型（${AP.models.length}）</b><span class="small muted">勾选要用的；能力是按名称猜的，点一下可以改</span></div>
-    <div class="card tw" style="box-shadow:none;max-height:300px;overflow:auto"><table class="t"><thead><tr><th></th><th>模型</th><th>能力</th></tr></thead><tbody>${AP.models.map(m => `<tr><td><input type="checkbox" data-pm="${esc(m.id)}" ${AP.picked.has(m.id) ? "checked" : ""} aria-label="${esc(m.id)}"></td><td class="mono small">${esc(m.id)}</td>
-      <td><div class="caps">${kindCaps(pr).map(c => `<button class="badge ${(AP.caps[m.id] || []).includes(c) ? "info" : ""}" data-pc="${esc(m.id)}|${c}" style="cursor:pointer">${capName(c)}</button>`).join("")}</div></td></tr>`).join("")}</tbody></table></div></div>`
+  if (AP.models) models = AP.models.length ? `<div id="apmodels">${pickerHtml(AP)}</div>`
     : `<div class="stack" id="apmodels"><p class="small" style="color:var(--warn)">这个 Key 下没有读到模型，可以在下面手动填一个模型名。</p><div class="field"><label for="apmodel">模型名</label><input id="apmodel" class="in mono" placeholder="例如 deepseek-chat"></div></div>`;
   box.innerHTML = `
     <div class="field"><div class="row between"><label for="aptext">粘贴</label><button class="btn sm" data-appaste>${I("clipboard-paste")}从剪贴板粘贴</button></div>
       <textarea id="aptext" class="ta mono" rows="3" placeholder="粘贴 API Key；也可以粘贴“接口地址 + Key”、环境变量或一整段 curl 命令">${esc(AP.text)}</textarea>
       <span class="hint">只在这台电脑上用：Key 保存在 Windows 凭据管理器里，不会写进设置文件或日志。</span></div>
     ${AP.choose.length && !AP.preset ? `<p class="small" style="color:var(--warn)">${I("info")} ${esc(AP.by)}。选好后只会把 Key 发给你选的那一家。</p>` : ""}
+    ${AP.refused ? `<p class="small" style="color:var(--warn)">${I("info")} ${esc(AP.refused)}</p>` : ""}
     <div class="field"><label>${AP.preset ? "识别结果，不对可以换" : AP.choose.length ? "这个 Key 是哪家的？" : "或者直接选"}</label><div class="row" style="gap:6px">${chips}</div></div>
     ${AP.busy ? `<p class="row small">${I("loader")}${esc(AP.busy)}</p>` : ""}
     ${pr ? `<div class="card" style="box-shadow:none;background:var(--sunken)"><div class="bd stack">
@@ -178,6 +178,7 @@ function drawAP() {
         ${pr.kind === "openai" ? `<div class="field full"><label for="apbase">接口地址</label><input id="apbase" class="in mono" value="${esc(AP.base || pr.base)}" placeholder="https://…/v1"></div>` : ""}</div></div></div>` : ""}
     ${models}`;
   drawFoot();
+  if (AP.models && AP.models.length) bindPicker(AP, kindCaps(pr), drawFoot);
   const ta = $("#aptext"); ta.oninput = debounce(() => { AP.text = ta.value; detectPaste(); }, 450);
   ["apname", "apkey", "apbase"].forEach(id => { const el = $("#" + id); if (el) el.oninput = () => { AP[{ apname: "name", apkey: "key", apbase: "base" }[id]] = el.value;
     if (id !== "apname" && AP.models) { AP.models = null; AP.picked = new Set(); const list = $("#apmodels"); if (list) list.remove(); drawFoot(); } }; });
@@ -197,7 +198,7 @@ async function detectPaste() {
   AP.busy = "正在识别…"; drawAP(); $("#aptext").focus();
   try {
     const r = await api("POST", "providers/detect", { text: AP.text });
-    AP.keyFound = r.key_found; AP.keyHint = r.key_hint; AP.base = r.base || ""; AP.by = r.by; AP.name = ""; AP.models = null;
+    AP.keyFound = r.key_found; AP.keyHint = r.key_hint; AP.base = r.base || ""; AP.by = r.by; AP.name = ""; AP.models = null; AP.others = r.others || []; AP.refused = "";
     AP.choose = r.choose ? r.presets : []; AP.preset = r.choose ? "" : (r.presets[0] || "");
     AP.busy = ""; drawAP();
     if (AP.preset && (AP.keyFound || AP.key)) loadModels();
@@ -209,10 +210,15 @@ async function loadModels() {
   AP.busy = "正在向 " + pr.name + " 读取可用模型…"; drawAP();
   try {
     const r = await api("POST", "providers/models", { kind: pr.kind, base: pr.kind === "openai" ? (AP.base || pr.base) : "", key: AP.key, paste: AP.text });
-    AP.models = r.models; AP.caps = Object.fromEntries(r.models.map(m => [m.id, m.caps]));
+    AP.models = r.models; AP.caps = Object.fromEntries(r.models.map(m => [m.id, m.caps])); AP.q = ""; AP.filter = "all"; AP.refused = "";
     const first = r.models.find(m => m.caps.length);
     AP.picked = new Set(first ? [first.id] : []);
-  } catch (e) { fail(e); }
+  } catch (e) {
+    const others = AP.others.filter(x => x !== AP.preset).map(x => presetById(x)).filter(Boolean);
+    // A key in a shared format that the likely service refused: say which other service issues that format.
+    if (others.length && /拒绝/.test(e.message)) AP.refused = `${pr.name} 不认这个 Key。${others.map(x => x.name).join("、")}的 Key 也是这种格式，点下面的「${others[0].name}」再试，只会发给你点的那一家。`;
+    else fail(e);
+  }
   AP.busy = ""; drawAP();
 }
 async function saveProvider() {
@@ -225,6 +231,66 @@ async function saveProvider() {
   if (await act(() => api("POST", "providers", { entry, key: AP.key, paste: AP.text }), `已添加 ${entry.name}，可以在能力分配里选它`)) closeAll();
 }
 
+/* ---------- model picker ----------
+   A service like OpenRouter offers hundreds of models: search by name, filter by what they can do, and redraw only the
+   rows so typing keeps focus and ticking keeps the list where it was. st: {models, picked, caps, q, filter}. */
+const PICK_SHOW = 200;
+function pickerHtml(st) {
+  return `<div class="stack" id="pk"><div class="row between"><b>这个 Key 可用的模型（${st.models.length}）</b><span class="small muted">勾选要用的；能力按服务给的说明或模型名推断，点一下可以改</span></div>
+    <div class="row" style="gap:6px;flex-wrap:wrap"><input id="pkq" class="in" style="flex:1;min-width:180px" placeholder="搜索模型，例如 qwen vl、gemini、claude" value="${esc(st.q)}" aria-label="搜索模型" autocomplete="off"><div class="row" id="pkf" style="gap:4px;flex-wrap:wrap"></div></div>
+    <div class="card tw" id="pkbox" style="box-shadow:none;max-height:340px;overflow:auto"><table class="t"><thead><tr><th style="width:36px"></th><th>模型</th><th>能力</th></tr></thead><tbody id="pkrows"></tbody></table></div>
+    <p class="small muted" id="pknote"></p></div>`;
+}
+function pickerShown(st) {
+  const words = st.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return st.models.filter(m => words.every(w => m.id.toLowerCase().includes(w)) &&
+    (st.filter === "all" || (st.filter === "picked" ? st.picked.has(m.id) : (st.caps[m.id] || []).includes(st.filter))));
+}
+function drawPicker(st, caps) {
+  const box = $("#pkbox"); if (!box) return;
+  const top = box.scrollTop, shown = pickerShown(st);
+  const filters = [["all", "全部", st.models.length], ["picked", "已勾选", st.picked.size],
+    ...caps.filter(c => ["see", "video", "asr"].includes(c)).map(c => [c, capName(c), st.models.filter(m => (st.caps[m.id] || []).includes(c)).length])];
+  $("#pkf").innerHTML = filters.map(([id, label, n]) => `<button class="btn sm ${st.filter === id ? "dark" : ""}" data-pkf="${id}">${esc(label)} ${n}</button>`).join("");
+  $("#pkrows").innerHTML = shown.slice(0, PICK_SHOW).map(m => `<tr><td><input type="checkbox" data-pm="${esc(m.id)}" ${st.picked.has(m.id) ? "checked" : ""} aria-label="${esc(m.id)}"></td><td class="mono small">${esc(m.id)}</td>
+    <td><div class="caps">${caps.map(c => `<button class="badge ${(st.caps[m.id] || []).includes(c) ? "info" : ""}" data-pc="${esc(m.id)}|${c}" style="cursor:pointer">${capName(c)}</button>`).join("")}</div></td></tr>`).join("");
+  $("#pknote").textContent = !shown.length ? "没有符合的模型，换个关键字试试" : shown.length > PICK_SHOW ? `符合的有 ${shown.length} 个，只列出前 ${PICK_SHOW} 个，输入关键字缩小范围` : `列出 ${shown.length} 个，已勾选 ${st.picked.size} 个`;
+  box.scrollTop = top;
+}
+function bindPicker(st, caps, changed) {
+  const root = $("#pk"); if (!root) return;
+  drawPicker(st, caps);
+  $("#pkq").oninput = debounce(() => { st.q = $("#pkq").value; drawPicker(st, caps); }, 120);
+  root.addEventListener("click", e => {
+    const t = e.target.closest("[data-pkf], [data-pm], [data-pc]"); if (!t) return;
+    if (t.dataset.pkf) { st.filter = t.dataset.pkf; $("#pkbox").scrollTop = 0; }
+    else if (t.dataset.pm) { t.checked ? st.picked.add(t.dataset.pm) : st.picked.delete(t.dataset.pm); }
+    else { const [mid, cap] = t.dataset.pc.split("|"); const c = st.caps[mid] || []; st.caps[mid] = c.includes(cap) ? c.filter(x => x !== cap) : [...c, cap]; }
+    drawPicker(st, caps); if (changed) changed();
+  });
+}
+/* Re-read a saved service's models and choose which to keep, with the same picker. */
+const MP = {};
+async function chooseModels(id) {
+  const p = byId(id); toast("正在读取可用模型…", "loader");
+  let r; try { r = await api("POST", "providers/models", { provider: id }); } catch (e) { return fail(e); }
+  $$(".toast").forEach(t => t.remove());
+  const saved = p.model_caps || {};
+  Object.assign(MP, { id, models: r.models, picked: new Set((p.models || []).filter(m => r.models.some(x => x.id === m))), q: "", filter: "all",
+    caps: Object.fromEntries(r.models.map(m => [m.id, saved[m.id] || m.caps])) });
+  openModal("mpmodal", "选择模型：" + p.name, "勾选这个服务要用的模型。能力分配里按每项能力选能做这件事的那个模型。");
+  $("#mpmodal .bd").innerHTML = pickerHtml(MP);
+  const foot = () => { $("#mpmodal .ft").innerHTML = `<button class="btn" data-close>取消</button><button class="btn primary" data-mpsave ${MP.picked.size ? "" : "disabled"}>保存（${MP.picked.size} 个模型）</button>`; };
+  foot(); bindPicker(MP, kindOf(p).caps, foot);
+  $("#mpmodal").addEventListener("click", async e => {
+    if (!e.target.closest("[data-mpsave]")) return;
+    const models = [...MP.picked], model_caps = Object.fromEntries(models.map(m => [m, MP.caps[m] || []]));
+    const union = [...new Set(models.flatMap(m => model_caps[m]))];
+    const change = { models, model_caps, ...(union.length ? { caps: union } : {}) };
+    if (await act(() => api("PATCH", "providers/" + encodeURIComponent(id), { change }), `已保存 ${models.length} 个模型`)) closeAll();
+  });
+}
+
 /* provider drawer */
 function providerDrawer(id) {
   const p = byId(id), k = kindOf(p), builtin = ["codex", "claude", "minimax", "edge", "windows"].includes(p.id);
@@ -233,7 +299,7 @@ function providerDrawer(id) {
     <div class="field"><label for="pv-name">名称</label><input id="pv-name" class="in" value="${esc(p.name)}"></div>
     ${p.kind === "openai" ? `<div class="field"><label for="pv-base">接口地址</label><input id="pv-base" class="in mono" value="${esc(p.base)}"></div>` : ""}
     ${k.key ? `<div class="field"><label for="pv-key">API Key</label><input id="pv-key" class="in mono" type="password" autocomplete="off" placeholder="${p.has_key ? "已保存 " + esc(p.key_hint) + "，留空不改" : "粘贴 Key"}"></div>` : ""}
-    ${(p.models || []).length ? `<div class="field"><label for="pv-model">默认模型</label><div class="inwrap"><select id="pv-model" class="sel">${p.models.map(m => `<option ${m === p.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>${p.kind !== "minimax" ? `<button class="btn" data-pvreload>${I("refresh-cw")}重读</button>` : ""}</div><span class="hint" id="pv-models-note">已选 ${p.models.length} 个模型</span></div>` : ""}
+    ${(p.models || []).length ? `<div class="field"><label for="pv-model">默认模型</label><div class="inwrap"><select id="pv-model" class="sel">${p.models.map(m => `<option ${m === p.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>${p.kind !== "minimax" ? `<button class="btn" data-pvreload>${I("list-checks")}选模型</button>` : ""}</div><span class="hint" id="pv-models-note">已选 ${p.models.length} 个模型</span></div>` : ""}
     ${["edge", "minimax"].includes(p.kind) ? `<div class="field"><label for="pv-voice">音色</label><input id="pv-voice" class="in mono" value="${esc(p.voice || "")}"><span class="hint">${p.kind === "edge" ? "例如 zh-CN-YunyangNeural、zh-CN-XiaoxiaoNeural" : "MiniMax 的 voice_id"}</span></div>` : ""}
     <div class="field"><label>能做的事</label><div class="row" style="gap:6px">${k.caps.map(c => `<label class="badge ${p.caps.includes(c) ? "info" : ""}" style="cursor:pointer"><input type="checkbox" data-pvcap="${c}" ${p.caps.includes(c) ? "checked" : ""} style="margin:0 4px 0 0">${capName(c)}</label>`).join("")}</div><span class="hint">取消勾选后，能力分配里不会再出现它。</span></div>
     <p class="small muted">${esc(p.note || "")}</p>`,
@@ -242,12 +308,10 @@ function providerDrawer(id) {
   d.addEventListener("click", async e => {
     if (e.target.closest("[data-pvtest]")) return testProvider(id);
     if (e.target.closest("[data-pvdel]")) { if (!d.dataset.confirm) { d.dataset.confirm = 1; return toast("再点一次「删除」确认，Key 也会一起删掉", "info"); } if (await act(() => api("DELETE", "providers/" + encodeURIComponent(id)), "已删除")) closeAll(); return; }
-    if (e.target.closest("[data-pvreload]")) { try { const r = await api("POST", "providers/models", { provider: id }); const sel = $("#pv-model"); const cur = sel.value;
-        sel.innerHTML = r.models.map(m => `<option ${m.id === cur ? "selected" : ""}>${esc(m.id)}</option>`).join(""); d.dataset.models = JSON.stringify(r.models.map(m => m.id)); $("#pv-models-note").textContent = `读到 ${r.models.length} 个模型，保存后全部可选`; } catch (er) { toast(er.message, "alert-triangle", true); } return; }
+    if (e.target.closest("[data-pvreload]")) return chooseModels(id);
     if (e.target.closest("[data-pvsave]")) {
       const change = { enabled: $("#pv-enabled").checked, name: $("#pv-name").value, caps: $$("[data-pvcap]", d).filter(x => x.checked).map(x => x.dataset.pvcap) };
       if ($("#pv-base")) change.base = $("#pv-base").value;
-      if (d.dataset.models) change.models = JSON.parse(d.dataset.models);
       if ($("#pv-model")) change.model = $("#pv-model").value;
       if ($("#pv-voice")) change.voice = $("#pv-voice").value;
       const key = ($("#pv-key") || {}).value || "";
@@ -436,19 +500,17 @@ function openDrawer(title, sub, ic, body, foot) {
   document.body.append(s, d); icons(); s.onclick = closeAll; d.addEventListener("click", e => { if (e.target.closest("[data-close]")) closeAll(); });
   const first = $("input, select, textarea", d); if (first) first.focus();
 }
-function openModal(id, title) {
+function openModal(id, title, sub = "粘贴 API Key 就行，也可以粘贴整段接口说明或 curl 命令。会自动识别是哪家、读取这个 Key 能用的模型。") {
   closeAll();
   const s = document.createElement("div"); s.className = "scrim"; const m = document.createElement("div"); m.className = "modal"; m.id = id;
-  m.innerHTML = `<div role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="hd"><div><h2>${esc(title)}</h2><p class="small muted">粘贴 API Key 就行，也可以粘贴整段接口说明或 curl 命令。会自动识别是哪家、读取这个 Key 能用的模型。</p></div><button class="btn ghost sm" data-close aria-label="关闭">${I("x")}</button></div><div class="bd stack"></div><div class="ft" style="padding:12px 20px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:8px"></div></div>`;
+  m.innerHTML = `<div role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="hd"><div><h2>${esc(title)}</h2><p class="small muted">${esc(sub)}</p></div><button class="btn ghost sm" data-close aria-label="关闭">${I("x")}</button></div><div class="bd stack"></div><div class="ft" style="padding:12px 20px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:8px"></div></div>`;
   document.body.append(s, m); s.onclick = closeAll;
   m.addEventListener("click", async e => {
     const b = e.target.closest("button, input[type=checkbox]"); if (!b) return;
     if (b.closest("[data-close]")) return closeAll();
     if (b.dataset.appaste !== undefined) { try { AP.text = await navigator.clipboard.readText(); drawAP(); detectPaste(); } catch (er) { $("#aptext").focus(); toast("没能读剪贴板，请按 Ctrl+V 粘贴", "info"); } return; }
-    if (b.dataset.preset) { AP.preset = b.dataset.preset; AP.by = ""; AP.name = ""; AP.base = presetById(AP.preset).base || AP.base; AP.models = null; drawAP(); if (AP.key || AP.keyFound) loadModels(); return; }
+    if (b.dataset.preset) { AP.preset = b.dataset.preset; AP.by = ""; AP.name = ""; AP.refused = ""; AP.base = presetById(AP.preset).base || AP.base; AP.models = null; drawAP(); if (AP.key || AP.keyFound) loadModels(); return; }
     if (b.dataset.apmodels !== undefined) return loadModels();
-    if (b.dataset.pm) { b.checked ? AP.picked.add(b.dataset.pm) : AP.picked.delete(b.dataset.pm); return drawAP(); }
-    if (b.dataset.pc) { const [mid, cap] = b.dataset.pc.split("|"); const c = AP.caps[mid] || []; AP.caps[mid] = c.includes(cap) ? c.filter(x => x !== cap) : [...c, cap]; return drawAP(); }
     if (b.dataset.apsave !== undefined) return saveProvider();
   });
 }

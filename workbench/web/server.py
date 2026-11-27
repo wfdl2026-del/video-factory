@@ -88,8 +88,8 @@ class Console:
                 key = key or s.keys.get(provider["id"])
             if kind not in catalog.KINDS:
                 raise ValueError("不认识这类服务。")
-            models = providers.list_models(kind, base, key)
-            return {"models": [{"id": model, "caps": providers.guess_caps(kind, model)} for model in models]}
+            models = providers.read_models(kind, base, key)
+            return {"models": [{"id": model, "caps": providers.guess_caps(kind, model, info)} for model, info in models]}
         if route == ("POST", "providers"):
             provider_id = s.add_provider(body.get("entry") or {}, self.pasted_key(body))
             return {"id": provider_id, **self.state()}

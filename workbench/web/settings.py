@@ -218,6 +218,13 @@ class Settings:
                 provider["models"] = models
                 if provider.get("model") not in models:
                     provider["model"] = models[0]
+                provider["model_caps"] = {model: caps_ for model, caps_ in (provider.get("model_caps") or {}).items()
+                                          if model in models}
+            if "model_caps" in change:
+                allowed = catalog.KINDS[provider["kind"]]["caps"]
+                provider["model_caps"] = {model: [cap for cap in caps_ if cap in allowed]
+                                          for model, caps_ in (change["model_caps"] or {}).items()
+                                          if model in provider.get("models", []) and isinstance(caps_, list)}
             if "model" in change:
                 if provider.get("models") and change["model"] not in provider["models"]:
                     raise ValueError("这个模型不在已选模型里。")

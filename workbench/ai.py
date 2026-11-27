@@ -186,6 +186,25 @@ def ask_gemini_media(provider, key, prompt, media, mime):
         raise Unfit("Gemini 没有返回内容（可能被安全设置拦截）") from None
 
 
+def ask_openai_media(provider, key, prompt, media, mime):
+    """A whole video with the prompt through an OpenAI-compatible chat endpoint, as a video_url data URL: the form
+    通义千问 VL, 智谱 GLM-4V, 豆包 and OpenRouter's video models take. A service that does not take video says so
+    with an error, and the route moves on (对标拆解 then reads the shots one by one)."""
+    data = Path(media).read_bytes()
+    if len(data) > MAX_MEDIA_BYTES:
+        raise ValueError(f"文件 {len(data) // 1024 // 1024} MB，超过一次能直接发送的 18 MB")
+    content = [{"type": "video_url", "video_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}},
+               {"type": "text", "text": prompt}]
+    payload = {"model": provider["model"], "messages": [{"role": "user", "content": content}],
+               "response_format": {"type": "json_object"}, "temperature": 0.3}
+    reply = post(provider["base"].rstrip("/") + "/chat/completions", payload, {"Authorization": f"Bearer {key}"}, key,
+                 timeout=600)
+    try:
+        return reply["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise Unfit("回复格式不是 OpenAI 兼容接口的格式") from None
+
+
 def multipart(fields, files):
     """A multipart/form-data body: fields {name: text}, files {name: (filename, bytes, mime)}."""
     boundary = "----VideoWorkbench" + uuid.uuid4().hex
@@ -230,9 +249,9 @@ def transcribe_openai(provider, key, prompt, media, mime):
 
 
 API_ADAPTERS = {"openai": ask_openai, "gemini": ask_gemini, "anthropic": ask_anthropic}
-# Whole files per capability: Gemini reads a video with its sound and transcribes audio; OpenAI-compatible
-# services only transcribe.
-MEDIA_ADAPTERS = {"video": {"gemini": ask_gemini_media},
+# Whole files per capability: Gemini reads a video with its sound and transcribes audio; OpenAI-compatible services
+# take a video in chat (models that can) and transcribe audio through /audio/transcriptions.
+MEDIA_ADAPTERS = {"video": {"gemini": ask_gemini_media, "openai": ask_openai_media},
                   "asr": {"gemini": ask_gemini_media, "openai": transcribe_openai}}
 
 

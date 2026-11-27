@@ -84,10 +84,32 @@ class PasteDetection(unittest.TestCase):
             self.assertEqual(found["key"], key)
             self.assertFalse(found["choose"])
 
-    def test_plain_sk_key_asks_which_service(self):
+    def test_a_deepseek_shaped_key_goes_to_deepseek_first(self):
+        # sk- plus 32 hex digits: DeepSeek's form (通义千问 issues the same form, so it is named as the other one).
         found = providers.detect(GOOD_KEY)
+        self.assertEqual((found["presets"], found["others"], found["choose"]), (["deepseek"], ["qwen"], False))
+        self.assertIn("通义千问", found["by"])
+        self.assertEqual(providers.detect("sk-" + "A1b2" * 5 + "T3BlbkFJ" + "C3d4" * 5)["presets"], ["openai"])
+        kimi = providers.detect("sk-" + "aB3" * 16)
+        self.assertEqual((kimi["presets"], kimi["others"]), (["kimi"], ["openai"]))
+        self.assertEqual(providers.detect("sk-" + "q" * 48)["presets"], ["siliconflow"])     # exact forms still win
+
+    def test_a_key_of_no_known_form_asks_which_service(self):
+        found = providers.detect("sk-" + "Ab1x" * 6)
         self.assertTrue(found["choose"])
         self.assertEqual(found["presets"][:2], ["deepseek", "qwen"])
+
+    def test_model_types_from_the_service_beat_the_name(self):
+        def info(inputs, outputs=("text",)):
+            return {"architecture": {"input_modalities": list(inputs), "output_modalities": list(outputs)}}
+        self.assertEqual(providers.guess_caps("openai", "google/gemini-2.5-flash", info(["text", "image", "video", "audio"])),
+                         ["write", "cover", "see", "video"])
+        self.assertEqual(providers.guess_caps("openai", "deepseek/deepseek-chat", info(["text"])), ["write", "cover"])
+        self.assertEqual(providers.guess_caps("openai", "openai/gpt-image-1", info(["text", "image"], ["image"])), [])
+        # Without that, by name: video-capable OpenAI-compatible models.
+        for model in ("qwen-vl-max", "qwen2.5-vl-72b-instruct", "qwen3-omni-flash", "glm-4.5v", "doubao-seed-1-6-250615"):
+            self.assertIn("video", providers.guess_caps("openai", model), model)
+        self.assertNotIn("video", providers.guess_caps("openai", "deepseek-chat"))
 
     def test_service_errors_never_repeat_the_key(self):
         message = providers.redact(f"Incorrect API key provided: {GOOD_KEY}", GOOD_KEY)
@@ -255,6 +277,25 @@ class ConsoleApi(unittest.TestCase):
             with self.assertRaises(HTTPError):
                 urlopen(self.base + path, timeout=10)
 
+    def test_choosing_models_again_keeps_what_each_can_do(self):
+        status, state = self.call("POST", "providers", {"key": GOOD_KEY, "entry": {
+            "kind": "openai", "preset": "openrouter", "name": "OpenRouter", "base": self.fake_base, "models": ["a/one"],
+            "caps": ["write"], "model_caps": {"a/one": ["write"]}}})
+        added = state["id"]
+        status, state = self.call("PATCH", f"providers/{added}", {"change": {
+            "models": ["google/gemini-2.5-flash", "qwen/qwen-vl-max"], "caps": ["see", "video", "write"],
+            "model_caps": {"google/gemini-2.5-flash": ["see", "video", "write"], "qwen/qwen-vl-max": ["see", "write", "voice"],
+                           "not/chosen": ["see"]}}})
+        self.assertEqual(status, 200)
+        provider = next(item for item in state["providers"] if item["id"] == added)
+        self.assertEqual(provider["models"], ["google/gemini-2.5-flash", "qwen/qwen-vl-max"])
+        self.assertEqual(provider["model"], "google/gemini-2.5-flash")
+        self.assertEqual(provider["model_caps"], {"google/gemini-2.5-flash": ["see", "video", "write"], "qwen/qwen-vl-max": ["see", "write"]})
+        self.assertIn("video", provider["caps"])
+        status, state = self.call("PUT", "routes", {"routes": {"video": [added, ""]}})
+        self.assertEqual((status, state["routes"]["video"]), (200, [added, ""]))
+        self.call("DELETE", f"providers/{added}")
+
     def test_paste_choose_models_and_add(self):
         original = {preset: catalog.PRESET_BY_ID[preset]["base"] for preset in catalog.SHARED_KEY_PRESETS}
         FakeModels.seen.clear()
@@ -267,7 +308,7 @@ class ConsoleApi(unittest.TestCase):
             for preset, base in original.items():
                 catalog.PRESET_BY_ID[preset]["base"] = base
         self.assertEqual(status, 200)
-        self.assertTrue(found["choose"])
+        self.assertEqual((found["presets"], found["others"], found["choose"]), (["deepseek"], ["qwen"], False))
         self.assertNotIn("key", found)
         self.assertNotIn(GOOD_KEY, json.dumps(found))
         self.assertTrue(found["key_found"])

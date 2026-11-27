@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import site
 import subprocess
+import time
 import traceback
 from urllib.parse import urlsplit
 import webbrowser
@@ -85,23 +86,43 @@ def workbench_windows(port):
     return found
 
 
+def front_within(user32, handle, seconds, step=0.05):
+    """Whether handle becomes the foreground window within `seconds`. Windows switches the foreground window
+    asynchronously, so reading it straight after SetForegroundWindow can still show the previous window."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if user32.GetForegroundWindow() == handle:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+
+
+def bring_forward(user32, handle, wait=2.0):
+    """Restore and raise a window; True once it really is in front (checked until `wait` seconds have passed)."""
+    if user32.IsIconic(handle):
+        user32.ShowWindow(handle, 9)     # SW_RESTORE
+    user32.SetForegroundWindow(handle)
+    if front_within(user32, handle, min(0.5, wait)):
+        return True
+    user32.SwitchToThisWindow(handle, True)     # when Windows refuses SetForegroundWindow, this still raises it
+    return front_within(user32, handle, wait)
+
+
 def focus_window(port):
-    """Bring this console's open window to the front. False when there is none (closed, or showing another port)."""
+    """Bring this console's open window to the front. False when there is none (closed, or showing another port).
+    The log says what Windows finally did, not what it showed the moment after asking."""
     windows = workbench_windows(port)
     if not windows:
         return False
     import ctypes
+    from ctypes import wintypes
     user32 = ctypes.windll.user32
-    handle = windows[0]
-    if user32.IsIconic(handle):
-        user32.ShowWindow(handle, 9)     # SW_RESTORE
-    user32.SetForegroundWindow(handle)
-    if user32.GetForegroundWindow() != handle:
-        user32.SwitchToThisWindow(handle, True)     # when Windows refuses SetForegroundWindow, this still raises it
-    if user32.GetForegroundWindow() == handle:
+    user32.GetForegroundWindow.restype = wintypes.HWND     # the default int would cut a 64-bit handle
+    if bring_forward(user32, windows[0]):
         print(f"已把打开着的工作台窗口（{window_title(port)}）切到前面。", flush=True)
     else:
-        print(f"找到了打开着的工作台窗口（{window_title(port)}），但 Windows 没让它切到前面。", flush=True)
+        print(f"找到了打开着的工作台窗口（{window_title(port)}），等了 2 秒 Windows 仍没让它切到前面。", flush=True)
     return True
 
 

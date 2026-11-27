@@ -23,6 +23,8 @@ MODEL = re.compile(r"[\"']?model[\"']?\s*[:=]\s*[\"']?([\w./:-]+)", re.I)
 VISION = re.compile(r"vl|vision|4o|gpt-4\.1|gpt-5|o[34]|gemini|claude|glm-4(\.\d+)?v|seed|pixtral|llava|qvq|omni|kimi-k2|internvl", re.I)
 NOT_CHAT = re.compile(r"embed|rerank|bge|dall|image|flux|stable|sdxl|tts|speech|audio|whisper|moderation|realtime|transcribe", re.I)
 ASR = re.compile(r"whisper|transcribe|asr|paraformer|sensevoice", re.I)
+# Models known to take a whole video in an OpenAI-compatible request (video_url), by name.
+VIDEO = re.compile(r"gemini|qwen[\w.-]*(vl|omni)|qvq|glm-4(\.\d+)?v|doubao-seed|seed-1|minicpm-v|internvl|kimi-vl|video", re.I)
 
 
 def parse(text):
@@ -59,6 +61,13 @@ def detect(text):
         exact = [item["id"] for item in catalog.PRESETS if item.get("key") and re.fullmatch(item["key"], key)]
         if exact:
             return {"key": key, "base": url, "model": model, "presets": exact, "by": "Key 格式", "choose": False}
+        if not url:
+            for form, likely, others in catalog.LIKELY_KEYS:
+                if re.fullmatch(form, key):
+                    names = "、".join(catalog.PRESET_BY_ID[item]["name"] for item in others)
+                    return {"key": key, "base": "", "model": model, "presets": [likely], "others": list(others),
+                            "by": f"Key 格式（{names}的 Key 也是这种格式，读不到模型时再换）" if others else "Key 格式",
+                            "choose": False}
     if url:     # an address nobody's preset knows: the person told us where the service is
         return {"key": key, "base": url, "model": model, "presets": ["custom"], "by": "接口地址", "choose": False}
     if key.startswith("sk-"):
@@ -101,30 +110,43 @@ def request(url, headers=None, data=None, timeout=TIMEOUT, secret=""):
 
 def list_models(kind, base, key):
     """Model ids the service offers to this key. Raises ValueError with a sentence for the console."""
+    return [model for model, _ in read_models(kind, base, key)]
+
+
+def read_models(kind, base, key):
+    """[(model id, what the service says about it)] — OpenRouter, for one, lists each model's input types."""
     if kind == "openai":
         if not re.fullmatch(r"https?://[^\s]+", base or ""):
             raise ValueError("请先填写以 http:// 或 https:// 开头的接口地址。")
         reply = request(base.rstrip("/") + "/models", {"Authorization": f"Bearer {key}"}, secret=key)
-        return sorted(item["id"] for item in reply.get("data", []) if isinstance(item, dict) and item.get("id"))
+        return sorted((item["id"], item) for item in reply.get("data", []) if isinstance(item, dict) and item.get("id"))
     if kind == "gemini":
         reply = request(f"{(base or catalog.PRESET_BY_ID['gemini']['base']).rstrip('/')}/v1beta/models?pageSize=200",
                         {"x-goog-api-key": key}, secret=key)
-        return sorted(item["name"].removeprefix("models/") for item in reply.get("models", [])
+        return sorted((item["name"].removeprefix("models/"), {}) for item in reply.get("models", [])
                       if "generateContent" in item.get("supportedGenerationMethods", []))
     if kind == "anthropic":
         reply = request((base or catalog.PRESET_BY_ID["anthropic"]["base"]).rstrip("/") + "/v1/models?limit=100",
                         {"x-api-key": key, "anthropic-version": "2023-06-01"}, secret=key)
-        return [item["id"] for item in reply.get("data", [])]
+        return [(item["id"], {}) for item in reply.get("data", [])]
     if kind == "minimax":
-        return ["speech-2.8-hd"]
+        return [("speech-2.8-hd", {})]
     raise ValueError("这类服务没有模型列表。")
 
 
-def guess_caps(kind, model):
-    """What a model can probably do, from its name. The console shows this as a guess the user can change."""
+def guess_caps(kind, model, info=None):
+    """What a model can probably do: from the input types the service lists (OpenRouter), else from its name.
+    The console shows this as a guess the user can change."""
     allowed = catalog.KINDS[kind]["caps"]
     if kind == "minimax":
         return ["voice"]
+    shape = (info or {}).get("architecture") or {}
+    inputs, outputs = shape.get("input_modalities"), shape.get("output_modalities")
+    if isinstance(inputs, list) and isinstance(outputs, list):
+        if "text" not in outputs:
+            return []
+        caps = ["write", "cover"] + (["see"] if "image" in inputs else []) + (["video"] if "video" in inputs else [])
+        return [cap for cap in caps if cap in allowed]
     if ASR.search(model):
         return [cap for cap in ("asr",) if cap in allowed]
     if NOT_CHAT.search(model):
@@ -132,8 +154,10 @@ def guess_caps(kind, model):
     caps = ["write", "cover"]
     if kind in ("gemini", "anthropic") or VISION.search(model):
         caps.append("see")
-    if kind == "gemini" or re.search(r"gemini", model, re.I):
+    if kind == "gemini":
         caps += ["video", "asr"]
+    elif VIDEO.search(model):
+        caps.append("video")
     return [cap for cap in caps if cap in allowed]
 
 

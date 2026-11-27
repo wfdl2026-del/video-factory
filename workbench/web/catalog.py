@@ -9,7 +9,7 @@ from .. import publish, wording
 # Each capability is a job the pipeline hands to a model service. A route picks a primary and a backup service.
 CAPABILITIES = (
     {"id": "see", "name": "看素材画面", "use": "看素材、选镜头、写旁白、清单核对（这些调用要发图片）"},
-    {"id": "video", "name": "看整段视频", "use": "对标拆解时连声音一起看完整条视频（没有时逐个镜头看画面）"},
+    {"id": "video", "name": "看整段视频", "use": "对标拆解时把整条视频发给模型看：Gemini，或通义千问 VL、智谱 GLM-4V、豆包、OpenRouter 上能看视频的模型等（没有时逐个镜头看画面）"},
     {"id": "write", "name": "写清单和文案", "use": "拍摄清单、各平台文案和封面标题（只发文字）"},
     {"id": "voice", "name": "配音", "use": "成片旁白"},
     {"id": "asr", "name": "语音转文字", "use": "对标视频的旁白原文：Gemini，或硅基流动 SenseVoice、OpenAI Whisper 等转写模型（没有时读画面字幕）"},
@@ -23,7 +23,7 @@ ROUTE_NEEDS = {"cover": "write"}
 KINDS = {
     "codex_cli": {"name": "Codex", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
     "claude_cli": {"name": "Claude Code", "label": "本机命令行", "caps": ("see", "write", "cover"), "key": False},
-    "openai": {"name": "OpenAI 兼容接口", "label": "API", "caps": ("see", "write", "asr", "cover"), "key": True},
+    "openai": {"name": "OpenAI 兼容接口", "label": "API", "caps": ("see", "video", "write", "asr", "cover"), "key": True},
     "gemini": {"name": "Google Gemini", "label": "API", "caps": ("see", "video", "write", "asr", "cover"), "key": True},
     "anthropic": {"name": "Claude API", "label": "API", "caps": ("see", "write", "cover"), "key": True},
     "minimax": {"name": "MiniMax 配音", "label": "API", "caps": ("voice",), "key": True},
@@ -62,6 +62,14 @@ PRESETS = (
 PRESET_BY_ID = {item["id"]: item for item in PRESETS}
 # Plain "sk-" keys: which presets to try, in order, when nothing else in the paste names the service.
 SHARED_KEY_PRESETS = ("deepseek", "qwen", "kimi", "siliconflow", "openai")
+# Key formats that point at one service but are also issued by another: (format, likely service, also possible).
+# The likely one is chosen and asked for its model list; only when it refuses the key does the page offer the others,
+# and only the one the person then picks is sent the key.
+LIKELY_KEYS = (
+    (r"sk-[0-9a-f]{32}", "deepseek", ("qwen",)),                               # DeepSeek; 通义千问 uses the same form
+    (r"sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}", "openai", ()),              # OpenAI's older keys
+    (r"sk-[A-Za-z0-9]{48}", "kimi", ("openai",)),                               # Moonshot (Kimi)
+)
 
 BUILTIN_PROVIDERS = (
     {"id": "codex", "name": "Codex", "kind": "codex_cli", "enabled": True, "caps": ["see", "write", "cover"],

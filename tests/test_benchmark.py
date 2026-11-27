@@ -1,6 +1,7 @@
 """对标拆解 and 模板库: measuring cuts, tidying the model's sections, templates, the similarity check and how a template
 reaches the shot list and the planner. The model is scripted; FFmpeg runs only when it is installed."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -462,12 +463,34 @@ class Transcribe(unittest.TestCase):
         self.assertIn(b"ID3fake-audio", got["body"])
         self.assertEqual(router.summary()[0]["used"], {"硅基流动": 1})
 
-    def test_a_chat_only_service_cannot_watch_a_whole_video(self):
+    def test_a_service_kind_without_video_cannot_watch_a_whole_video(self):
         from workbench import ai
-        router = ai.Router({"video": [({"id": "ds", "name": "DeepSeek", "kind": "openai", "base": "x", "model": "m"}, "k")]})
+        router = ai.Router({"video": [({"id": "cl", "name": "Claude API", "kind": "anthropic", "base": "x", "model": "m"}, "k")]})
         with self.assertRaises(ValueError) as caught:
             router.ask_media("video", Path("."), b.ASR_SCHEMA, "", Path("x.mp4"), "video/mp4")
         self.assertIn("不能直接看整段视频", str(caught.exception))
+
+    def test_an_openai_compatible_service_gets_the_whole_video(self):
+        from workbench import ai
+        clip = Path(tempfile.mkdtemp()) / "clip.mp4"
+        clip.write_bytes(b"\x00\x00\x00\x18ftypmp42video")
+        sent = []
+
+        def post(url, payload, headers, key, timeout=0):
+            sent.append((url, payload, headers, timeout))
+            return {"choices": [{"message": {"content": json.dumps({"text": "看到了"})}}]}
+
+        provider = {"id": "qw", "name": "通义千问", "kind": "openai", "base": "https://dashscope.example/v1/", "model": "qwen-vl-max"}
+        with mock.patch.object(ai, "post", post):
+            reply = ai.Router({"video": [(provider, "sk-k")]}).ask_media("video", clip.parent, b.ASR_SCHEMA, "看这条视频", clip, "video/mp4")
+        self.assertEqual(json.loads(reply), {"text": "看到了"})
+        url, payload, headers, timeout = sent[0]
+        self.assertEqual((url, headers, timeout), ("https://dashscope.example/v1/chat/completions", {"Authorization": "Bearer sk-k"}, 600))
+        video, text = payload["messages"][0]["content"]
+        self.assertEqual(video["type"], "video_url")
+        self.assertEqual(video["video_url"]["url"], "data:video/mp4;base64," + base64.b64encode(clip.read_bytes()).decode())
+        self.assertTrue(text["text"].startswith("看这条视频"))
+        self.assertEqual(payload["model"], "qwen-vl-max")
 
     def test_each_capability_uses_a_model_that_can_do_it(self):
         from workbench.web.settings import for_capability

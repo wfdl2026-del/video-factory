@@ -267,6 +267,17 @@
   - **`test_on_another_port_a_new_window_is_opened` 在 Windows 上失败**：测试只替换了 `webbrowser.open`，Windows 上走的是 `subprocess.Popen` 启动 Edge。改成用 `ON_WINDOWS` 开关按 Windows 分支跑，`Popen` 和 `webbrowser.open` 都替换掉，核对启动的是 Edge 和新端口的地址，测试不会打开真实浏览器。
   - 验证（Linux）：窗口判断 8 种标题和程序组合（含 Codex 的 Ego 窗口、同标题非 Edge、旧端口、无端口旧页面）；已有正确窗口时不开新的；窗口关了开新的；只有旧端口窗口时为新地址开新的；非 Windows 用默认浏览器。Chromium 里页面标题是「视频工作台 · 8791」。测试共 164 项通过，跳过 11 项。窗口枚举和切前台只能在 Windows 实测。
 
+模型配置三处改进和聚焦日志（分支 `claude/web-release`，2026-11-27）。
+
+- 用户反馈（截图是「模型与服务」的能力分配表）：
+  - **「看整段视频」只能选 Gemini**：OpenAI 兼容接口这一类没有这项能力，也没有发视频的适配器。改法：OpenAI 兼容接口加上「看整段视频」；新适配器 `ai.ask_openai_media` 把整条视频作为 `video_url`（`data:video/mp4;base64,…`）和提示词一起发到 `/chat/completions`，这是通义千问 VL、智谱 GLM-4V、豆包、OpenRouter 收视频的写法。所选模型不收视频时服务会报错，路由照常换备用，最后退回逐个镜头看画面。模型能不能看视频：OpenRouter 的模型列表带每个模型的输入类型（`architecture.input_modalities`），直接按它标「看素材画面」「看整段视频」，只输出图片的模型不列能力；其他服务按模型名推断（gemini、qwen…vl/omni、qvq、glm-4.xv、doubao-seed 等）。都能在页面上改。
+  - **OpenRouter 几百个模型不好选**：添加服务时的模型表加搜索（空格分开几个词都要命中）和筛选（全部、已勾选、看素材画面、看整段视频、语音转文字，带个数）；只列前 200 个并提示缩小范围；勾选和改能力只重画表格，输入框不丢焦点，列表停在原来的位置。服务「配置」里原来的「重读」会把读到的全部模型（几百个）塞进默认模型下拉框，改成「选模型」，用同一个选择器增减模型，保存模型和每个模型的能力（`edit_provider` 支持 `model_caps`）。
+  - **粘贴 DeepSeek 的 Key 要手动选**：`sk-` 加 32 位十六进制是 DeepSeek 的格式，但通义千问也发这种格式；之前为了不把 Key 发给别家，这种 Key 一律让人选。改法：`catalog.LIKELY_KEYS` 按格式先认最可能的一家（DeepSeek；`sk-` 加 48 位字母数字认 Kimi；带 `T3BlbkFJ` 的老格式认 OpenAI），直接向这一家读模型；这一家拒绝时页面写明「通义千问的 Key 也是这种格式」，高亮通义千问，点了才发给它。Key 始终只发给一家。
+  - 截图里「语音转文字」选的是 DeepSeek：DeepSeek 没有语音转写接口，这一项会失败，拆解时退回读画面字幕；建议改成硅基流动的 SenseVoice 或 Gemini。
+- Codex 反馈（`97b58b3`，v0.0.4-qa）：同名窗口并存时切对了、关窗重开通过、Windows 测试 164/164、交互式断网安装弹框完整且退出码 2。问题：系统已经把正确窗口切到前台，日志却写「Windows 没让它切到前面」。根因：`SetForegroundWindow` 返回后前台窗口是异步切换的，紧接着读 `GetForegroundWindow` 可能还是记事本；另外 `GetForegroundWindow` 没声明返回类型，64 位句柄会被截成 int。改法：`bring_forward` 请求后在 0.5 秒内反复看前台窗口，没到再用 `SwitchToThisWindow`，再等最多 2 秒，日志按最终结果写；返回类型声明为 HWND。
+- 验证（Linux）：测试 172 项通过，跳过 11 项。新增：DeepSeek/Kimi/OpenAI 老格式的识别和备选、看不出格式时仍让人选；按 OpenRouter 的输入类型标能力、按名称推断视频模型；OpenAI 兼容接口收到整条视频（`video_url` 数据、地址、超时）；重新选模型保存每个模型的能力，并能把它分配给「看整段视频」；切前台延迟 0.3 秒到达算成功、`SetForegroundWindow` 被拒时改用 `SwitchToThisWindow`、一直不到时 2 秒内报告、日志按最终结果。浏览器（Chromium，假 OpenRouter 350 个模型）：前 200 个和提示、搜 gemini 剩 2 个且焦点在搜索框、「看整段视频」筛出 4 个、滚到中间勾选后列表不跳、Gemini 2.5 Flash 按输入类型标了看视频、添加后「看整段视频」能选 OpenRouter 且状态可用、「选模型」改成 3 个模型并保存各自能力；DeepSeek 格式的 Key 直接认成 DeepSeek，DeepSeek 拒绝（浏览器里模拟，没有真的发给 DeepSeek）时出现改选通义千问的提示、通义千问高亮、没有报错弹框；无脚本错误。
+- 未验证：真实的通义千问 VL、智谱、豆包、OpenRouter 收视频（这里没有这些 Key）；各家对 base64 视频的大小限制；Windows 上的前台切换日志。
+
 ## 每次怎么交付
 
 每一项先记录操作入口、产物和一个能判定成败的例子，开发完成后再做一次针对性实测。需要比较新功能效果时用新输入，旧样片留作回归用例。记录实际匹配和人工修改数量，后续再比较生产耗时。工作台生成成功只说明制作流程跑通，经营结果应按真实发布和询盘记录评价。

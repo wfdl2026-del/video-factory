@@ -527,6 +527,61 @@ class OneWindow(unittest.TestCase):
         self.assertEqual(focused, [])
         self.assertEqual(launched, [[self.EDGE, "--app=http://127.0.0.1:50000/", "--window-size=1360,880"]])
 
+    class Desktop:
+        """user32 as far as bring_forward uses it: the foreground window changes `delay` seconds after a request
+        (SetForegroundWindow, or SwitchToThisWindow when `refuse_set`), like Windows switching asynchronously."""
+
+        def __init__(self, delay=0.0, refuse_set=False, never=False):
+            self.delay, self.refuse_set, self.never = delay, refuse_set, never
+            self.front, self.switch_at, self.calls = 99, None, []
+
+        def IsIconic(self, handle):
+            return False
+
+        def ShowWindow(self, handle, how):
+            self.calls.append("ShowWindow")
+
+        def SetForegroundWindow(self, handle):
+            self.calls.append("SetForegroundWindow")
+            if not self.refuse_set and not self.never:
+                self.switch_at = (time.monotonic() + self.delay, handle)
+            return True
+
+        def SwitchToThisWindow(self, handle, alt_tab):
+            self.calls.append("SwitchToThisWindow")
+            if not self.never:
+                self.switch_at = (time.monotonic() + self.delay, handle)
+
+        def GetForegroundWindow(self):
+            if self.switch_at and time.monotonic() >= self.switch_at[0]:
+                self.front = self.switch_at[1]
+            return self.front
+
+    def test_a_switch_that_lands_a_moment_later_counts(self):
+        # Codex's case: Windows raised the window, but only after the first look at the foreground window.
+        desk = self.Desktop(delay=0.3)
+        self.assertTrue(start.bring_forward(desk, 7))
+        self.assertEqual(desk.calls, ["SetForegroundWindow"])
+
+    def test_a_refused_set_falls_back_to_switch(self):
+        desk = self.Desktop(delay=0.2, refuse_set=True)
+        self.assertTrue(start.bring_forward(desk, 7))
+        self.assertEqual(desk.calls, ["SetForegroundWindow", "SwitchToThisWindow"])
+
+    def test_a_window_that_never_comes_forward_is_reported(self):
+        desk = self.Desktop(never=True)
+        began = time.monotonic()
+        self.assertFalse(start.bring_forward(desk, 7, wait=0.4))
+        self.assertLess(time.monotonic() - began, 1.5)
+
+    def test_the_log_says_what_windows_finally_did(self):
+        for landed, expected in ((True, "已把打开着的工作台窗口（视频工作台 · 8789）切到前面"), (False, "仍没让它切到前面")):
+            with mock.patch.object(start, "workbench_windows", return_value=[7]), mock.patch("ctypes.windll", mock.Mock(), create=True), \
+                    mock.patch.object(start, "bring_forward", return_value=landed) as raised, mock.patch("builtins.print") as said:
+                self.assertTrue(start.focus_window(8789))
+            self.assertEqual(raised.call_args[0][1], 7)
+            self.assertIn(expected, said.call_args[0][0])
+
     def test_without_windows_apis_the_default_browser_opens(self):
         with mock.patch.object(start, "ON_WINDOWS", False), mock.patch.object(start.subprocess, "Popen") as popen, \
                 mock.patch.object(start.webbrowser, "open") as browser:
