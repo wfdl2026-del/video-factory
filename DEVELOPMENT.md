@@ -277,6 +277,8 @@
 - Codex 反馈（`97b58b3`，v0.0.4-qa）：同名窗口并存时切对了、关窗重开通过、Windows 测试 164/164、交互式断网安装弹框完整且退出码 2。问题：系统已经把正确窗口切到前台，日志却写「Windows 没让它切到前面」。根因：`SetForegroundWindow` 返回后前台窗口是异步切换的，紧接着读 `GetForegroundWindow` 可能还是记事本；另外 `GetForegroundWindow` 没声明返回类型，64 位句柄会被截成 int。改法：`bring_forward` 请求后在 0.5 秒内反复看前台窗口，没到再用 `SwitchToThisWindow`，再等最多 2 秒，日志按最终结果写；返回类型声明为 HWND。
 - 验证（Linux）：测试 172 项通过，跳过 11 项。新增：DeepSeek/Kimi/OpenAI 老格式的识别和备选、看不出格式时仍让人选；按 OpenRouter 的输入类型标能力、按名称推断视频模型；OpenAI 兼容接口收到整条视频（`video_url` 数据、地址、超时）；重新选模型保存每个模型的能力，并能把它分配给「看整段视频」；切前台延迟 0.3 秒到达算成功、`SetForegroundWindow` 被拒时改用 `SwitchToThisWindow`、一直不到时 2 秒内报告、日志按最终结果。浏览器（Chromium，假 OpenRouter 350 个模型）：前 200 个和提示、搜 gemini 剩 2 个且焦点在搜索框、「看整段视频」筛出 4 个、滚到中间勾选后列表不跳、Gemini 2.5 Flash 按输入类型标了看视频、添加后「看整段视频」能选 OpenRouter 且状态可用、「选模型」改成 3 个模型并保存各自能力；DeepSeek 格式的 Key 直接认成 DeepSeek，DeepSeek 拒绝（浏览器里模拟，没有真的发给 DeepSeek）时出现改选通义千问的提示、通义千问高亮、没有报错弹框；无脚本错误。
 - 未验证：真实的通义千问 VL、智谱、豆包、OpenRouter 收视频（这里没有这些 Key）；各家对 base64 视频的大小限制；Windows 上的前台切换日志。
+- Windows 实测（Codex，`561c3aa`，v0.0.5-qa）：同时开着 Edge「视频工作台 · 8792」和 Ego 预览、记事本在前台时点快捷方式，切回 Edge 窗口，窗口和 pythonw 各一个、PID 不变，日志写「已把打开着的工作台窗口（视频工作台 · 8792）切到前面」；测试 172/172；真实 DeepSeek Key 只粘 Key 就认出 DeepSeek 并读到 deepseek-flash、deepseek-v4-pro；真实 OpenRouter「选模型」读到 435 个、先列 200 个，按「看整段视频」筛选后搜索勾选 google/gemini-2.5-flash，保存重载后模型和能力都在（只验了模型目录、搜索和保存，没有真的发视频）。
+- 跟进：给「语音转文字」配硅基流动的 SenseVoice 时，硅基流动的 `/models` 默认可能只列对话模型，SenseVoice 不在里面。改法：读硅基流动的模型时再按 `type=audio&sub_type=speech-to-text` 读一次语音模型并合并（这次失败不影响主列表）；模型选择器下面加「列表里没有的模型」输入框，填模型名加入，按名字推断能力（SenseVoice、Whisper 等标语音转文字）。验证（Linux）：新增 1 项测试（只对硅基流动多读一次、多读失败时照常返回），共 173 项通过；浏览器里填 `FunAudioLLM/SenseVoiceSmall` 加入后自动勾选并标「语音转文字」，添加后「语音转文字」能选硅基流动且状态可用。没有硅基流动的 Key，真实列表没验证。
 
 ## 每次怎么交付
 

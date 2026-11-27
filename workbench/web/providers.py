@@ -118,8 +118,17 @@ def read_models(kind, base, key):
     if kind == "openai":
         if not re.fullmatch(r"https?://[^\s]+", base or ""):
             raise ValueError("请先填写以 http:// 或 https:// 开头的接口地址。")
-        reply = request(base.rstrip("/") + "/models", {"Authorization": f"Bearer {key}"}, secret=key)
-        return sorted((item["id"], item) for item in reply.get("data", []) if isinstance(item, dict) and item.get("id"))
+        headers = {"Authorization": f"Bearer {key}"}
+        found = {item["id"]: item for item in request(base.rstrip("/") + "/models", headers, secret=key).get("data", [])
+                 if isinstance(item, dict) and item.get("id")}
+        if "siliconflow" in base:
+            # 硅基流动 lists speech models (SenseVoice for 语音转文字) only when asked for that type.
+            try:
+                extra = request(base.rstrip("/") + "/models?type=audio&sub_type=speech-to-text", headers, secret=key)
+                found.update({item["id"]: item for item in extra.get("data", []) if isinstance(item, dict) and item.get("id")})
+            except ValueError:
+                pass
+        return sorted(found.items())
     if kind == "gemini":
         reply = request(f"{(base or catalog.PRESET_BY_ID['gemini']['base']).rstrip('/')}/v1beta/models?pageSize=200",
                         {"x-goog-api-key": key}, secret=key)

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -98,6 +99,32 @@ class PasteDetection(unittest.TestCase):
         found = providers.detect("sk-" + "Ab1x" * 6)
         self.assertTrue(found["choose"])
         self.assertEqual(found["presets"][:2], ["deepseek", "qwen"])
+
+    def test_siliconflow_lists_its_speech_models_too(self):
+        asked = []
+
+        def fake(url, headers=None, data=None, timeout=0, secret=""):
+            asked.append(url)
+            if "type=audio" in url:
+                return {"data": [{"id": "FunAudioLLM/SenseVoiceSmall"}, {"id": "TeleAI/TeleSpeechASR"}]}
+            return {"data": [{"id": "deepseek-ai/DeepSeek-V3"}, {"id": "Qwen/Qwen2.5-VL-72B-Instruct"}]}
+
+        with mock.patch.object(providers, "request", fake):
+            models = providers.list_models("openai", "https://api.siliconflow.cn/v1", "sk-x")
+            self.assertIn("FunAudioLLM/SenseVoiceSmall", models)
+            self.assertEqual(providers.guess_caps("openai", "FunAudioLLM/SenseVoiceSmall"), ["asr"])
+            self.assertEqual(asked, ["https://api.siliconflow.cn/v1/models", "https://api.siliconflow.cn/v1/models?type=audio&sub_type=speech-to-text"])
+            asked.clear()
+            providers.list_models("openai", "https://api.deepseek.com/v1", "sk-x")
+            self.assertEqual(asked, ["https://api.deepseek.com/v1/models"])     # only 硅基流动 is asked twice
+
+        def no_filter(url, **kwargs):
+            if "type=audio" in url:
+                raise ValueError("不认这个参数")
+            return {"data": [{"id": "deepseek-ai/DeepSeek-V3"}]}
+
+        with mock.patch.object(providers, "request", lambda url, *args, **kwargs: no_filter(url)):
+            self.assertEqual(providers.list_models("openai", "https://api.siliconflow.cn/v1", "sk-x"), ["deepseek-ai/DeepSeek-V3"])
 
     def test_model_types_from_the_service_beat_the_name(self):
         def info(inputs, outputs=("text",)):

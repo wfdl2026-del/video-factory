@@ -239,8 +239,11 @@ function pickerHtml(st) {
   return `<div class="stack" id="pk"><div class="row between"><b>这个 Key 可用的模型（${st.models.length}）</b><span class="small muted">勾选要用的；能力按服务给的说明或模型名推断，点一下可以改</span></div>
     <div class="row" style="gap:6px;flex-wrap:wrap"><input id="pkq" class="in" style="flex:1;min-width:180px" placeholder="搜索模型，例如 qwen vl、gemini、claude" value="${esc(st.q)}" aria-label="搜索模型" autocomplete="off"><div class="row" id="pkf" style="gap:4px;flex-wrap:wrap"></div></div>
     <div class="card tw" id="pkbox" style="box-shadow:none;max-height:340px;overflow:auto"><table class="t"><thead><tr><th style="width:36px"></th><th>模型</th><th>能力</th></tr></thead><tbody id="pkrows"></tbody></table></div>
-    <p class="small muted" id="pknote"></p></div>`;
+    <p class="small muted" id="pknote"></p>
+    <div class="row" style="gap:6px"><input id="pkadd" class="in mono" style="flex:1;min-width:180px" placeholder="列表里没有的模型，填模型名，例如 FunAudioLLM/SenseVoiceSmall" aria-label="手动添加模型名" autocomplete="off"><button class="btn sm" data-pkadd>${I("plus")}加入</button></div></div>`;
 }
+/* What a model typed by hand can probably do, by its name (the server guesses the same way for listed models). */
+const typedCaps = (id, caps) => (/whisper|transcribe|asr|paraformer|sensevoice/i.test(id) ? ["asr"] : ["write", "cover"]).filter(c => caps.includes(c));
 function pickerShown(st) {
   const words = st.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return st.models.filter(m => words.every(w => m.id.toLowerCase().includes(w)) &&
@@ -262,6 +265,12 @@ function bindPicker(st, caps, changed) {
   drawPicker(st, caps);
   $("#pkq").oninput = debounce(() => { st.q = $("#pkq").value; drawPicker(st, caps); }, 120);
   root.addEventListener("click", e => {
+    if (e.target.closest("[data-pkadd]")) {
+      const id = $("#pkadd").value.trim(); if (!id) return $("#pkadd").focus();
+      if (!st.models.some(m => m.id === id)) { st.models.push({ id, caps: typedCaps(id, caps) }); st.caps[id] = typedCaps(id, caps); }
+      st.picked.add(id); st.q = id; st.filter = "all"; $("#pkq").value = id; $("#pkadd").value = "";
+      drawPicker(st, caps); if (changed) changed(); return;
+    }
     const t = e.target.closest("[data-pkf], [data-pm], [data-pc]"); if (!t) return;
     if (t.dataset.pkf) { st.filter = t.dataset.pkf; $("#pkbox").scrollTop = 0; }
     else if (t.dataset.pm) { t.checked ? st.picked.add(t.dataset.pm) : st.picked.delete(t.dataset.pm); }
