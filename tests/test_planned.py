@@ -6,11 +6,9 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import time
 import unittest
@@ -20,18 +18,28 @@ HOME = os.environ.setdefault("VIDEO_WORKBENCH_HOME", tempfile.mkdtemp(prefix="vw
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from workbench import delivery, feishu_more, gdrive, minimax_voice, music, options, pipeline as p, publish, quick_video  # noqa: E402
-from workbench.web import environment, handoff, studio  # noqa: E402
+from workbench.web import environment, studio  # noqa: E402
 from workbench.web.keystore import FileStore  # noqa: E402
 from workbench.web.server import Console  # noqa: E402
 from workbench.web.settings import Settings  # noqa: E402
 
 
-def fake_cli(folder, name, body):
-    """An executable that logs its arguments to calls.jsonl and answers like the real tool."""
-    path = Path(folder) / name
-    path.write_text("#!" + sys.executable + "\n" + textwrap.dedent(body), encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-    return path
+class FakeTool:
+    """Stands in for subprocess.run of one command-line tool, in this process on every system.
+
+    answer(args) gets the arguments after the program and returns what the tool prints; every call is kept
+    in .calls (program, arguments, keyword arguments), so a test can check what the workbench actually ran."""
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def __call__(self, command, **kwargs):
+        program, *args = [str(part) for part in command]
+        self.calls.append((program, args, kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout=self.answer(args), stderr="")
+
+    def args(self):
+        return [args for _program, args, _kwargs in self.calls]
 
 
 class Speed(unittest.TestCase):
@@ -121,27 +129,28 @@ class Bitable(unittest.TestCase):
 
     def test_after_upload_writes_one_row_and_one_message_per_file(self):
         folder = Path(tempfile.mkdtemp(dir=HOME))
-        cli = fake_cli(folder, "lark-cli", f'''
-            import json, sys
-            args = sys.argv[1:]
-            with open({str(folder / "calls.jsonl")!r}, "a", encoding="utf-8") as log:
-                log.write(json.dumps(args, ensure_ascii=False) + "\\n")
-            if "/fields" in " ".join(args):
-                print(json.dumps({{"code": 0, "data": {{"items": [{{"field_name": "标题", "type": 1}}, {{"field_name": "链接", "type": 15}}]}}}}))
-            elif "/records" in " ".join(args):
-                print(json.dumps({{"code": 0, "data": {{"record": {{"record_id": "rec123"}}}}}}))
-            elif "/im/v1/chats" in " ".join(args):
-                print(json.dumps({{"code": 0, "data": {{"items": [{{"chat_id": "oc_abcdefghij12", "name": "门店交付群"}}]}}}}))
-            else:
-                print(json.dumps({{"ok": True, "data": {{"message_id": "om_1"}}}}))
-        ''')
+        cli = folder / "lark-cli.exe"
+
+        def answer(args):
+            joined = " ".join(args)
+            if "/fields" in joined:
+                return json.dumps({"code": 0, "data": {"items": [{"field_name": "标题", "type": 1}, {"field_name": "链接", "type": 15}]}})
+            if "/records" in joined:
+                return json.dumps({"code": 0, "data": {"record": {"record_id": "rec123"}}})
+            if "/im/v1/chats" in joined:
+                return json.dumps({"code": 0, "data": {"items": [{"chat_id": "oc_abcdefghij12", "name": "门店交付群"}]}})
+            return json.dumps({"ok": True, "data": {"message_id": "om_1"}})
+
+        tool = FakeTool(answer)
         receipt = {"url": "https://x.feishu.cn/file/box1", "name": "花.mp4", "sha256": "ab" * 32}
         info = {"title": "当天的花", "duration": 10.6, "lines": ["一句"], "version": "定稿"}
         link = "https://abc.feishu.cn/base/BascnAbCdEfGh123?table=tblAbCd1234"
-        with mock.patch.object(delivery, "lark_binary", return_value=cli):
+        with mock.patch.object(delivery, "lark_binary", return_value=cli), mock.patch.object(delivery.subprocess, "run", tool):
             receipt, notes = feishu_more.after_upload(folder, receipt, info, bitable=link, chat="门店交付群")
             again, notes_again = feishu_more.after_upload(folder, receipt, info, bitable=link, chat="门店交付群")
-        calls = [json.loads(line) for line in (folder / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({program for program, _args, _kwargs in tool.calls}, {str(cli)})
+        self.assertTrue(all(kwargs["cwd"] == folder for _program, _args, kwargs in tool.calls))
+        calls = tool.args()
         writes = [call for call in calls if "POST" in call]
         sends = [call for call in calls if "+messages-send" in call]
         self.assertEqual((len(writes), len(sends)), (1, 1))
@@ -169,30 +178,32 @@ class Drive(unittest.TestCase):
 
     def test_upload_then_reuse_without_changing_sharing(self):
         folder = Path(tempfile.mkdtemp(dir=HOME))
-        store = folder / "drive.json"
-        store.write_text("[]", encoding="utf-8")
-        fake_cli(folder, "rclone", f'''
-            import json, os, sys
-            args = sys.argv[1:]
-            with open({str(folder / "calls.jsonl")!r}, "a", encoding="utf-8") as log:
-                log.write(json.dumps(args, ensure_ascii=False) + "\\n")
-            files = json.load(open({str(store)!r}, encoding="utf-8"))
+        files = []     # what the Drive folder holds
+
+        def answer(args):
             if args[0] == "lsjson":
-                print(json.dumps(files))
-            elif args[0] == "copyto":
-                files.append({{"Name": args[2].split(":", 1)[1], "Size": os.path.getsize(args[1]), "ID": "1FileIdAbCdEfGhIjK"}})
-                json.dump(files, open({str(store)!r}, "w", encoding="utf-8"))
-        ''')
+                return json.dumps(files)
+            if args[0] == "copyto":
+                files.append({"Name": args[2].split(":", 1)[1], "Size": os.path.getsize(args[1]), "ID": "1FileIdAbCdEfGhIjK"})
+            return ""
+
+        tool = FakeTool(answer)
         video = folder / "成片.mp4"
         video.write_bytes(b"video" * 100)
-        with mock.patch.dict(os.environ, {"PATH": str(folder) + os.pathsep + os.environ["PATH"]}):
+        rclone = str(folder / "rclone.exe")
+        # Not looked up on PATH, so the test is the same whether or not this computer has rclone.
+        with mock.patch.object(gdrive, "binary", return_value=rclone), mock.patch.object(gdrive.subprocess, "run", tool):
             first = gdrive.upload(video, "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQr", "当天的花", lambda note: None)
             second = gdrive.upload(video, "1AbCdEfGhIjKlMnOpQr", "当天的花", lambda note: None)
-        calls = [json.loads(line) for line in (folder / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({program for program, _args, _kwargs in tool.calls}, {rclone})
+        calls = tool.args()
         self.assertEqual(sum(call[0] == "copyto" for call in calls), 1)
-        self.assertTrue(all("1AbCdEfGhIjKlMnOpQr" in call for call in calls))
-        self.assertFalse(any(call[0] == "link" for call in calls))     # no public link is made
+        copy = next(call for call in calls if call[0] == "copyto")
+        self.assertEqual(copy[1:3], [str(video), f"{gdrive.REMOTE}:{first['name']}"])
+        self.assertTrue(all(call[call.index("--drive-root-folder-id") + 1] == "1AbCdEfGhIjKlMnOpQr" for call in calls))
+        self.assertEqual({call[0] for call in calls}, {"lsjson", "copyto"})     # nothing makes a link or changes sharing
         self.assertEqual(first["url"], "https://drive.google.com/file/d/1FileIdAbCdEfGhIjK/view")
+        self.assertEqual(second["url"], first["url"])
         self.assertEqual((first["reused"], second["reused"]), (False, True))
         self.assertTrue(first["name"].startswith("当天的花-"))
 
