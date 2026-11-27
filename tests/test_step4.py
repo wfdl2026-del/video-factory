@@ -349,6 +349,11 @@ class Api(Served):
 
     def test_jianying_draft_needs_the_component_and_a_folder(self):
         identifier = self.new_video("20261126-130000-ddddd")
+        # A folder that cannot exist, so the answer does not depend on 剪映 being installed on this computer
+        # (on Windows the default draft folder is used when the setting is empty).
+        missing = Path(tempfile.mkdtemp(dir=HOME)) / "没有这个草稿目录"
+        self.call("PUT", "modules/jianying", {"enabled": True, "values": {"draft_root": str(missing)}})
+        self.addCleanup(self.call, "PUT", "modules/jianying", {"enabled": True, "values": {"draft_root": ""}})
         status, started = self.call("POST", f"projects/{identifier}/draft")
         if status == 422:     # no pyJianYingDraft here: said straight away, with the install offered
             self.assertEqual(started["fix"], "jianying_draft")
@@ -429,6 +434,51 @@ class Library(Served):
         status, listing = self.call("GET", "footage")
         entry = next(item for item in listing["clips"] if item["path"] == entry["path"])
         self.assertEqual((entry["tags"], entry["description"], entry["tagged_by"]), (["花束"], "店员包花", "模型"))
+
+
+class JianyingWindows(unittest.TestCase):
+    """The window checks that failed on a cold start of 剪映 (error 1400 on the first 「在剪映打开」)."""
+
+    class Gui:
+        class error(Exception):
+            def __init__(self, winerror):
+                super().__init__(winerror)
+                self.winerror = winerror
+
+        def __init__(self, alive):
+            self.alive = alive
+
+        def WindowFromPoint(self, point):
+            return 7
+
+        def GetAncestor(self, handle, flag):
+            if handle not in self.alive:
+                raise self.error(1400)
+            return 100
+
+        def GetClassName(self, handle):
+            if handle not in self.alive:
+                raise self.error(1400)
+            return "Qt"
+
+        def GetWindowText(self, handle):
+            return "剪映专业版"
+
+    def test_a_window_destroyed_between_the_two_calls_is_not_ready_not_a_crash(self):
+        from workbench import jianying_export as jy
+        self.assertEqual(jy.root_at(self.Gui(alive={7}), (5, 5)), 100)
+        self.assertEqual(jy.root_at(self.Gui(alive=set()), (5, 5)), 0)
+        self.assertEqual(jy.describe(self.Gui(alive=set()), 7), "已失效的窗口 #7")
+        self.assertIn("正在切换", jy.describe(self.Gui(alive=set()), 0))
+
+    def test_launch_waits_for_the_window_that_stays(self):
+        from workbench import jianying_export as jy
+        # The splash handle 11 is replaced by the home window 22, which then stays.
+        seen = iter([(), (11,), (11,), (22,), (22,), (22,), (22,)])
+        self.assertEqual(jy.settle(lambda: next(seen), lambda: False, seconds=5), (22,))
+        stopped = iter([(11,)] * 10)
+        with self.assertRaises(InterruptedError):
+            jy.settle(lambda: next(stopped), lambda: True, seconds=5)
 
 
 class Batches(unittest.TestCase):

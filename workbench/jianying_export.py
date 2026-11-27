@@ -12,6 +12,49 @@ import time
 from . import pipeline as p
 
 
+class StaleWindow(ValueError):
+    """The 剪映 window being driven was destroyed or replaced (it does this while starting up)."""
+
+
+def root_at(gui, point):
+    """The top-level window under a screen point, or 0 while the window there is being created or destroyed.
+
+    WindowFromPoint and GetAncestor are two calls: on a cold start 剪映 replaces its loading surfaces between
+    them, and GetAncestor then fails with error 1400 (invalid window handle)."""
+    try:
+        hit = gui.WindowFromPoint(point)
+        return gui.GetAncestor(hit, 2) if hit else 0
+    except gui.error:
+        return 0
+
+
+def describe(gui, handle):
+    """Class, title and handle of a window for the job log, without failing on a vanished one."""
+    if not handle:
+        return "没有窗口（正在切换）"
+    try:
+        return f"{gui.GetClassName(handle)}「{gui.GetWindowText(handle)}」#{handle}"
+    except gui.error:
+        return f"已失效的窗口 #{handle}"
+
+
+def settle(observe, wait, seconds=30, steady=3):
+    """Wait until observe() gives the same non-empty answer `steady` times in a row (one call per wait()).
+
+    Used after launching 剪映: its first visible window is a placeholder that is replaced as it loads."""
+    deadline = time.monotonic() + seconds
+    last, count = None, 0
+    while time.monotonic() < deadline:
+        current = observe()
+        count = count + 1 if current and current == last else (1 if current else 0)
+        last = current
+        if count >= steady:
+            return current
+        if wait():
+            raise InterruptedError
+    return last if count else None
+
+
 class KeyboardInput(ctypes.Structure):
     _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD),
                 ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
@@ -238,6 +281,8 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
             dismiss_promotion(pid)
             if stop.wait(0.15):
                 raise InterruptedError
+        if not win32gui.IsWindow(handle):
+            raise StaleWindow("剪映窗口在操作过程中被替换了。")
         raise ValueError("未能恢复剪映当前操作窗口。请查看剪映是否有需要处理的提示。")
 
     def region(handle, left, top, right, bottom):
@@ -309,8 +354,11 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
                                   for size, _, _ in PROMOTION_LAYOUTS.values()))
 
     def point_in_window(handle, point):
-        hit = win32gui.WindowFromPoint(point)
-        return hit == handle or win32gui.IsChild(handle, hit)
+        try:
+            hit = win32gui.WindowFromPoint(point)
+            return hit == handle or bool(win32gui.IsChild(handle, hit))
+        except win32gui.error:
+            return False
 
     def dismiss_promotion(pid):
         # The subscription panel has an exact native title and a verified owner. Its close
@@ -405,7 +453,7 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
         for notice in windows(is_candidate):
             # Read only a visible notification from this copy of Jianying.
             probe = region(notice, 0.35, 0.52, 0.35, 0.52)
-            if win32gui.GetAncestor(win32gui.WindowFromPoint(probe[:2]), 2) != notice:
+            if root_at(win32gui, probe[:2]) != notice:
                 continue
             if not is_shortcut_conflict(read_ocr(win32gui.GetWindowRect(notice))):
                 continue
@@ -470,14 +518,31 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
             stop.wait(0.15)
         raise ValueError("未能恢复并激活剪映编辑器。请检查剪映是否有需要处理的弹窗。")
 
+    def hit_test(handle, x, y, seconds=3):
+        """Wait until the point lands on handle. A point on a window that is being swapped (cold start) or on a
+        剪映 promotion is retried; anything else covering it for the whole time is reported by name."""
+        deadline = time.monotonic() + seconds
+        hit = 0
+        while True:
+            if not win32gui.IsWindow(handle):
+                raise StaleWindow("剪映窗口在启动过程中被替换了。")
+            hit = root_at(win32gui, (x, y))
+            if hit == handle:
+                return
+            if dismiss_promotion(process_id(handle)):
+                require_focus(handle)
+                continue
+            if time.monotonic() >= deadline:
+                break
+            if stop.wait(0.2):
+                raise InterruptedError
+            require_focus(handle)
+        progress(f"点击位置 ({x}, {y}) 上是 {describe(win32gui, hit)}，不是剪映窗口 {describe(win32gui, handle)}。")
+        raise ValueError("剪映控件被其他窗口遮挡，请在桌面上重试。")
+
     def click(handle, x, y, *, hover_delay=0, before_click=None):
         require_focus(handle)
-        hit = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2)
-        if hit != handle and dismiss_promotion(process_id(handle)):
-            require_focus(handle)
-            hit = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2)
-        if hit != handle:
-            raise ValueError("剪映控件被其他窗口遮挡，请在桌面上重试。")
+        hit_test(handle, x, y)
         win32api.SetCursorPos((x, y))
         if hover_delay and stop.wait(hover_delay):
             raise InterruptedError
@@ -485,8 +550,7 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
         if before_click is not None:
             before_click()
             require_focus(handle)
-        if win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2) != handle:
-            raise ValueError("剪映控件被其他窗口遮挡，请在桌面上重试。")
+        hit_test(handle, x, y, seconds=1)
         win32api.SetCursorPos((x, y))
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
@@ -665,6 +729,21 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
             raise ValueError("剪映未打开搜索到的草稿。请查看剪映中的提示。")
         raise ValueError(f"剪映首页未找到编号为 {run_id} 的草稿。请确认工作台使用的是剪映当前的草稿目录。")
 
+    def jianying_windows(seconds):
+        """The 剪映 windows once the set has stopped changing (same handles, visible, not minimised)."""
+        def observe():
+            found = []
+            for handle in windows(is_jianying_window):
+                try:
+                    if not win32gui.IsIconic(handle) and editor_process(handle):
+                        found.append((handle, win32gui.GetWindowRect(handle)))
+                except win32gui.error:
+                    continue
+            return tuple(found)
+        settled = settle(observe, lambda: stop.wait(0.5), seconds=seconds)
+        return [(handle, editor_process(handle)) for handle, _ in settled or ()
+                if win32gui.IsWindow(handle) and editor_process(handle)]
+
     def find_control(window, test, error="找不到 Windows 文件夹选择器的控件。"):
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
@@ -700,21 +779,16 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
                     or not (Path(draft["draft"]) / "draft_info.json").is_file()):
                 raise ValueError("找不到这份工作台草稿，请重新生成。")
         progress("正在定位剪映窗口…")
+        launched = False
         editors = [(handle, editor_process(handle)) for handle in windows(is_jianying_window)]
         editors = [(handle, file) for handle, file in editors if file]
         if launcher and not editors:
             if not p.editor_running() and not draft["registered"]:
                 p.register_existing(draft)
             subprocess.Popen([str(launcher)], cwd=launcher.parent)
-            deadline = time.monotonic() + 24
-            while not editors and time.monotonic() < deadline:
-                ready()
-                for handle in windows(is_jianying_window):
-                    executable = editor_process(handle)
-                    if executable:
-                        editors.append((handle, executable))
-                if not editors:
-                    stop.wait(0.2)
+            launched = True
+            progress("正在启动剪映，等它的首页加载稳定…")
+            editors = jianying_windows(seconds=40)
             if not editors:
                 raise ValueError("剪映没有打开首页。请检查启动提示后重试。")
         if len(editors) != 1:
@@ -750,7 +824,22 @@ def control_editor(draft, stop, progress, *, export_path=None, launcher=None, on
             if kind != "HomeWindow":
                 raise ValueError("没有识别到剪映首页。请关闭挡住首页的提示后重试。")
             progress(f"正在打开工作台草稿 {run_id}…")
-            open_from_home(home, run_id)
+            try:
+                open_from_home(home, run_id)
+            except (StaleWindow, win32gui.error) as error:
+                if isinstance(error, win32gui.error) and getattr(error, "winerror", 0) != 1400:
+                    raise
+                # A cold start can swap the home window while the search box is being clicked. The second try
+                # finds the window 剪映 settled on; this was the "无效的窗口句柄" on the first open.
+                if not launched:
+                    raise
+                progress("剪映首页刚加载完又换了窗口，重新定位后再打开…")
+                found = jianying_windows(seconds=20)
+                if len(found) != 1 or process_id(found[0][0]) != pid:
+                    raise ValueError("剪映启动后首页窗口变了，没能重新定位。请再点一次「在剪映打开」。") from None
+                home = found[0][0]
+                activate_editor(home, pid)
+                open_from_home(home, run_id)
             progress("正在核对剪映编辑器中的草稿编号…")
             def is_next_editor(handle):
                 return handle != home and process_id(handle) == pid and is_jianying_window(handle)
