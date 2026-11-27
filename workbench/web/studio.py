@@ -1,6 +1,6 @@
 """Videos in the web console: project records, footage, the one-click pipeline and videos from a written script.
 
-Projects live in .workbench/projects.json (the file the old Tk workbench used, so its projects show up here too).
+Projects live in .workbench/projects.json (the file the old Tk workbench used, so projects made there show up here too).
 Every model call in a job goes through the routes chosen in 模型与服务 (ai.Router), and every number the modules
 expose is applied for the job (options.Options). 剪映, 飞书, 审片 and 定稿 are in handoff.py.
 """

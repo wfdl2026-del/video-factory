@@ -1,6 +1,6 @@
 """Settings the one-click pipeline reads while it runs.
 
-The defaults are the values the pipeline used before the console existed, so the Tk workbench behaves as before.
+The defaults are the values the pipeline used before the console existed, so code that runs outside a console job (scripts, tests) behaves as it always did.
 The web console builds an Options from its saved settings and applies it for the length of one job. Each job sees
 its own options (a context variable), so several videos can be generated at once with different settings.
 """

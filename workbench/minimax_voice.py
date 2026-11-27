@@ -34,7 +34,7 @@ def save_key(value):
 
 
 # The web console sets the key it keeps for the running job (per job, so jobs running together do not mix keys);
-# the Tk workbench leaves this empty.
+# outside a job it is empty and the key comes from the Credential Manager or MINIMAX_API_KEY.
 KEY_OVERRIDE = contextvars.ContextVar("video_workbench_minimax_key", default=None)
 
 

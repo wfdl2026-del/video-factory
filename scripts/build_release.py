@@ -19,7 +19,9 @@ def main():
     target = ROOT / "dist" / f"{name}.zip"
     target.parent.mkdir(exist_ok=True)
     sources = [ROOT / path for path in ("启动工作台.cmd", "README.md", "requirements.txt")]
-    sources.extend(path for path in (ROOT / "workbench").iterdir() if path.suffix in {".py", ".ps1"})
+    # The whole package, including the web console's page files (workbench/web/static).
+    sources.extend(path for path in (ROOT / "workbench").rglob("*")
+                   if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
     with ZipFile(target, "w", ZIP_DEFLATED) as archive:
         for path in sorted(sources):
             archive.write(path, f"{name}/{path.relative_to(ROOT).as_posix()}")

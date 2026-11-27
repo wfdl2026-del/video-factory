@@ -13,7 +13,7 @@ async function api(method, path, body) {
   const res = await fetch("/api/" + path, { method, headers: { "X-WB-Token": TOKEN, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty */ }
-  if (!res.ok) { const err = new Error(data.error || `请求失败（${res.status}）`); err.fix = data.fix; throw err; }
+  if (!res.ok) { const err = new Error(data.error || `请求失败（${res.status}）`); err.fix = data.fix; err.status = res.status; throw err; }
   return data;
 }
 /* Run an API change; on success keep the new state and re-render, on failure show the sentence. Returns the reply or null. */
@@ -69,7 +69,8 @@ function renderRail() {
   $("#rail").innerHTML = `<div class="logo"><span class="logo-mark">${I("clapperboard")}</span><div>视频工作台<small>门店短视频生产</small></div></div>` +
     NAV.map(([g, items]) => `<div class="group">${g}</div>` + items.map(([id, ic, label]) =>
       `<button class="nav" data-go="${id}" ${(UI.route === "project" ? "projects" : UI.route) === id ? 'aria-current="page"' : ""}>${I(ic)}<span>${label}</span>${PLANNED[id] ? `<span class="tag">第 ${PLANNED[id].step} 步</span>` : id === "environment" && missingCount() ? `<span class="badge">${missingCount()}</span>` : ""}</button>`).join("")).join("") +
-    `<div class="rail-foot"><span class="live">本机服务运行中</span><span>v${esc(ST.env.version)} · 设置只存在这台电脑上</span></div>`;
+    `<div class="rail-foot"><span class="live">本机服务运行中</span><span>${esc(ST.env.version)} · 设置只存在这台电脑上</span>` +
+    `<button class="btn sm ghost quit" data-quit>${I("power")}退出工作台</button></div>`;
 }
 function missingCount() { return (ST.components || []).filter(c => c.state === "missing" && c.installable).length; }
 function go(route) { UI.route = route; try { history.replaceState(null, "", "#" + route); } catch (e) { /* ignore */ } render(); window.scrollTo({ top: 0 }); }
@@ -474,10 +475,35 @@ $("#q").addEventListener("keydown", e => {
   e.target.value = ""; go(hit[1]); if (hit[2]) setTimeout(() => moduleDrawer(hit[2]), 50);
 });
 
+/* ---------- the local service ---------- */
+/* The page checks in every minute: that keeps a console started from the shortcut running while the window is open,
+   and shows a notice when the console has stopped (it stops by itself a while after its window is closed). */
+let GONE = false;
+function serviceGone(text) {
+  GONE = true;
+  let b = $("#gone");
+  if (!b) { b = document.createElement("div"); b.id = "gone"; b.className = "gone"; b.setAttribute("role", "alert"); document.body.append(b); }
+  b.innerHTML = `${I("power")}<span>${esc(text)}</span>`; icons();
+}
+async function ping() {
+  try { await api("GET", "ping"); if (GONE) location.reload(); }
+  catch (e) {
+    if (e.status === 403) return location.reload();     // restarted: the page needs the new token
+    if (!e.status) serviceGone("工作台已经停止。从开始菜单打开「视频工作台」就能接着用，做好的视频和设置都还在。");
+  }
+}
+setInterval(ping, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
+async function quit() {
+  if (!confirm("退出后这个窗口里的页面就不能用了，要用时再从开始菜单打开「视频工作台」。确定退出？")) return;
+  try { await api("POST", "shutdown", {}); serviceGone("工作台已退出，可以关掉这个窗口了。"); } catch (e) { fail(e); }
+}
+
 /* ---------- page actions ---------- */
 document.addEventListener("click", async e => {
   const t = e.target.closest("button, [data-go], [data-pi], [data-si]"); if (!t || t.closest(".drawer, .modal")) return;
   if (t.dataset.go) return go(t.dataset.go);
+  if (t.dataset.quit !== undefined) return quit();
   if (t.dataset.test) return testProvider(t.dataset.test);
   if (t.dataset.install) return installComponent(t.dataset.install);
   if (t.dataset.login) { try { const r = await api("POST", `environment/${t.dataset.login}/login`); toast(r.message, "log-in"); } catch (er) { fail(er); } return; }

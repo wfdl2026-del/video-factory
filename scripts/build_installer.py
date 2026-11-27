@@ -60,7 +60,7 @@ def build(version):
             interpreter, "-I", "-m", "pip", "--isolated", "install", "--only-binary", ":all:",
             "--no-compile", "--disable-pip-version-check", "--no-input", "-r", ROOT / "requirements.txt",
         ], check=True)
-        subprocess.run([interpreter, "-I", "-c", "import tkinter, pyJianYingDraft, PIL, win32gui"], check=True)
+        subprocess.run([interpreter, "-I", "-c", "import tkinter, pyJianYingDraft, PIL, win32gui, edge_tts"], check=True)
         shutil.copytree(ROOT / "workbench", payload / "workbench",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for name in ("README.md", "requirements.txt"):

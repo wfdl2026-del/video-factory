@@ -270,6 +270,10 @@ table.t { width: 100%; border-collapse: collapse; }
 .stages li.done { color: var(--ink); } .stages li.done svg { color: var(--ok); }
 .stages li.now { color: var(--ink); font-weight: 600; } .stages li.now svg { color: var(--accent); animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.quit { align-self: flex-start; color: inherit; margin-left: -10px; opacity: .8; }
+.quit:hover { opacity: 1; background: rgba(255, 255, 255, .08); }
+.gone { position: fixed; top: 0; left: 0; right: 0; z-index: 70; background: var(--warn); color: #fff; padding: 10px 16px; display: flex; gap: 8px; align-items: center; justify-content: center; font-size: 14px; box-shadow: var(--shadow-lg); }
+.gone svg { flex: none; }
 .toast { position: fixed; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); background: var(--ink); color: var(--surface); padding: 10px 16px; border-radius: 9px; z-index: 60; font-size: 13.5px; display: flex; gap: 8px; align-items: center; box-shadow: var(--shadow-lg); max-width: calc(100% - 32px); }
 
 @media (max-width: 1080px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .split, .result { grid-template-columns: minmax(0, 1fr); } .player { position: static; max-width: 320px; } .g3 { grid-template-columns: minmax(0, 1fr); } }

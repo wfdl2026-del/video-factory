@@ -12,10 +12,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from .. import music, pipeline as p, quick_video
-from . import benchmarks, catalog, copybook, environment, footage, handoff, providers, studio
+from . import benchmarks, catalog, copybook, environment, footage, handoff, instance, providers, studio
 from .. import benchmark
 from .jobs import Jobs
 from .keystore import default_store, hint
@@ -23,7 +24,6 @@ from .settings import Settings
 
 STATIC = Path(__file__).with_name("static")
 MAX_BODY = 2_000_000
-VERSION = "0.1"
 
 
 class Console:
@@ -34,13 +34,25 @@ class Console:
         self.jobs = jobs or Jobs()
         self.token = secrets.token_urlsafe(24)
         self.port = 0
+        self.watch = instance.Watch()
+        self.stop = None     # set by make_server
 
     def state(self):
         data = self.settings.public()
-        data["env"] = {"version": VERSION, "windows": os.name == "nt", "data_home": str(p.DATA_HOME)}
+        data["env"] = {"version": instance.release(), "windows": os.name == "nt", "data_home": str(p.DATA_HOME)}
         data["components"] = environment.status()
         data["installing"] = {job.result_hint: job.id for job in self.jobs.running("install") if getattr(job, "result_hint", "")}
         return data
+
+    def shutdown(self, force=False):
+        """Stop the server after this reply; refused while a task is in progress unless forced (uninstall)."""
+        running = self.jobs.running()
+        if running and not force:
+            raise ValueError(f"还有 {len(running)} 个任务在进行（{running[0].title}），等它完成后再退出。")
+        if not self.stop:
+            raise ValueError("这个工作台不能从页面退出。")
+        threading.Timer(0.3, self.stop).start()
+        return {"stopping": True}
 
     def pasted_key(self, body):
         """The key for an add-service request: typed into the key box, else taken from the pasted text again.
@@ -56,6 +68,10 @@ class Console:
         s = self.settings
         if route == ("GET", "state"):
             return self.state()
+        if route == ("GET", "ping"):
+            return {"ok": True}
+        if route == ("POST", "shutdown"):
+            return self.shutdown(bool(body.get("force")))
         if route == ("PUT", "routes"):
             s.set_routes(body.get("routes") or {})
             return self.state()
@@ -513,11 +529,22 @@ class Handler(BaseHTTPRequestHandler):
         self.route("DELETE")
 
     def route(self, method):
+        self.console.watch.begin()
+        try:
+            return self.dispatch(method)
+        finally:
+            self.console.watch.end()
+
+    def dispatch(self, method):
         if not self.allowed_host():
             return self.send_json(HTTPStatus.FORBIDDEN, {"error": "只接受本机访问。"})
         url = urlparse(self.path)
         path = url.path
         query = dict(parse_qsl(url.query))
+        if path == "/alive" and method == "GET":
+            # No token: a second start uses this to tell the workbench from another program on the port.
+            return self.send_json(HTTPStatus.OK, {"app": instance.APP, "root": str(p.ROOT), "pid": os.getpid(),
+                                                  "version": instance.release(), "busy": bool(self.console.jobs.running())})
         if path == "/api/benchmarks/upload" and method == "PUT":
             return self.upload_benchmark(query)
         if path.startswith("/api/") and method == "PUT" and path.endswith("/upload"):
@@ -689,14 +716,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"出错了：{type(error).__name__}: {error}"})
 
 
-def make_server(console, port=0):
+def make_server(console, port=0, fallback=True):
+    """A server on 127.0.0.1:port; when the port is taken, any free port (or OSError when fallback is off)."""
     handler = type("ConsoleHandler", (Handler,), {"console": console})
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     except OSError:
+        if not fallback:
+            raise
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
     console.port = server.server_address[1]
+    console.stop = lambda: threading.Thread(target=server.shutdown, name="shutdown", daemon=True).start()
     return server
 
 

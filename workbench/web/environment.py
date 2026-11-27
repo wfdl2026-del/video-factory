@@ -1,6 +1,6 @@
 """What this computer needs for each service and module, whether it is there, and how to install it.
 
-Python components install into the workbench's own folder (pip --target, the same folder the Tk workbench uses), so
+Python components install into the workbench's own folder (pip --target, the same folder bootstrap.py installs into when started from the ZIP), so
 nothing global changes. FFmpeg comes from the installer's checked download. Command-line tools (Codex, Claude Code,
 飞书 CLI) install with npm, which needs Node.js; when Node.js is missing and winget exists, Node.js LTS is installed
 first. Logging in always happens in a window the user sees: the console never handles those passwords.
@@ -33,7 +33,7 @@ def requirement(name):
 
 
 def use_installed():
-    """Make components installed by this console (or the Tk bootstrap) importable and runnable in this process."""
+    """Make components installed by this console (or by bootstrap.py) importable and runnable in this process."""
     if DEPS.is_dir() and str(DEPS) not in sys.path:
         site.addsitedir(str(DEPS))
     importlib.invalidate_caches()

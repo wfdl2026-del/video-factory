@@ -1,6 +1,5 @@
 import argparse
 import importlib.util
-from pathlib import Path
 import shutil
 import site
 import subprocess
@@ -18,14 +17,13 @@ def dependencies_available(folder):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--web", action="store_true", help="打开网页控制台，而不是原来的窗口")
+    parser.add_argument("--web", action="store_true", help="（旧参数，现在总是打开网页工作台）")
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info < (3, 11):
         print("视频工作台需要 Windows 和 Python 3.11 或以上版本。")
         return 1
-    if importlib.util.find_spec("tkinter") is None:
-        print("当前 Python 缺少 tkinter。请安装包含 Tcl/Tk 的 Windows 桌面版 Python。")
-        return 1
+    # tkinter is only for the 「从本机选文件」 window; the rest of the workbench runs without it.
+    picker = importlib.util.find_spec("tkinter") is not None
 
     folder = p.STATE / "deps"
     ready = dependencies_available(folder)
@@ -36,6 +34,8 @@ def main():
         print("视频工具：" + ("缺少 " + "、".join(missing) if missing else "FFmpeg 和 FFprobe 已就绪"))
         editor = p.known_editor()
         print("剪映：" + (str(editor) if editor else "未检测到，安装国内剪映后可重新检查。"))
+        if not picker:
+            print("选文件窗口：当前 Python 没有 tkinter，「从本机选文件」用不了，可以把视频拖进页面。")
         try:
             delivery.lark_binary()
         except ValueError:
@@ -55,13 +55,8 @@ def main():
             print("草稿组件安装失败。请检查网络和 Python 的 pip 后再启动。")
             return result.returncode
 
-    executable = Path(sys.executable)
-    windowed = executable.with_name("pythonw.exe")
-    if args.web:
-        # The console runs in this window so closing the window stops the server.
-        return subprocess.run([str(executable), "-X", "utf8", "-m", "workbench.web"], cwd=p.ROOT).returncode
-    subprocess.Popen([str(windowed if windowed.is_file() else executable), "-X", "utf8", "-m", "workbench"], cwd=p.ROOT)
-    return 0
+    # The console runs in this window, so closing the window stops it.
+    return subprocess.run([sys.executable, "-X", "utf8", "-m", "workbench.web"], cwd=p.ROOT).returncode
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """API keys for model services, kept out of the settings file.
 
-On Windows each key is a generic credential in the Windows Credential Manager, like the MiniMax key the Tk workbench
-already saves (same name, so that key carries over). Elsewhere (development and tests only) keys go to a file only the
+On Windows each key is a generic credential in the Windows Credential Manager, like the MiniMax key the old Tk workbench
+saved (same name, so that key carries over). Elsewhere (development and tests only) keys go to a file only the
 current user can read.
 """
 

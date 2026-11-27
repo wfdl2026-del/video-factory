@@ -12,7 +12,7 @@ BrandingText "视频工作台 ${VERSION}"
 !include "WinVer.nsh"
 
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装视频工作台。$\r$\n$\r$\nPython 和草稿组件已包含在安装包中。安装时需联网准备 FFmpeg 和 FFprobe。$\r$\n$\r$\n点击「安装」开始。"
+!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装视频工作台。$\r$\n$\r$\n工作台在本机运行，用 Edge 窗口打开。Python 和草稿组件已包含在安装包中，安装时需联网准备 FFmpeg 和 FFprobe。$\r$\n$\r$\n点击「安装」开始。"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchWorkbench
 !define MUI_FINISHPAGE_RUN_TEXT "打开视频工作台"
@@ -36,8 +36,27 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; Stop the console that runs from $INSTDIR (its runtime files are in use while it runs). Exit code 3: a task is in progress.
+!macro StopConsole un
+Function ${un}StopConsole
+  IfFileExists "$INSTDIR\launch.pyw" 0 done
+  IfFileExists "$INSTDIR\runtime\python.exe" 0 done
+  nsExec::Exec '"$INSTDIR\runtime\python.exe" -I -X utf8 "$INSTDIR\launch.pyw" --stop'
+  Pop $0
+  ${If} $0 == "3"
+    MessageBox MB_ICONEXCLAMATION "视频工作台还有任务在进行。请等任务完成，或在工作台左下角点「退出工作台」后再试。" /SD IDOK
+    SetErrorLevel 3
+    Abort
+  ${EndIf}
+  done:
+FunctionEnd
+!macroend
+!insertmacro StopConsole ""
+!insertmacro StopConsole "un."
+
 Section "安装视频工作台"
   SetShellVarContext current
+  Call StopConsole
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}\*"
   DetailPrint "正在准备 FFmpeg 和 FFprobe，首次安装需要联网。"
@@ -62,6 +81,7 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  Call un.StopConsole
   Delete "$SMPROGRAMS\视频工作台\视频工作台 ${VERSION}.lnk"
   RMDir "$SMPROGRAMS\视频工作台"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoWorkbench-${VERSION}"

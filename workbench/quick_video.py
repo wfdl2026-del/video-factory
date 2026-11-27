@@ -651,7 +651,7 @@ def choose(project, topic, progress):
 def prepare_voiced(project, progress, previous_folder, bounds):
     """p.prepare with the voice from the routed services: when one voice service fails, the next one reads it.
 
-    Without a router (the Tk workbench) this is p.prepare with the project's own voice choice."""
+    Without a router (scripts and tests) this is p.prepare with the project's own voice choice."""
     if shot_labels.ROUTER is None:
         return p.prepare(project, progress, previous_folder, duration_bounds=bounds)
     voices = shot_labels.voices()

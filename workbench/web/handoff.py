@@ -1,6 +1,6 @@
 """After the cut: 审片, 定稿, 剪映 fine-tuning and 飞书 delivery, one video or several at a time.
 
-These used to live in the Tk workbench (制作与审片, 交付归档, 剪映草稿, 飞书交付, 批量交付). Here they work on the
+These used to live in the old Tk workbench (removed in the release round) (制作与审片, 交付归档, 剪映草稿, 飞书交付, 批量交付). Here they work on the
 video the web pipeline made:
 
 - 审片: a note per sentence (待补拍, 需修改, 已处理). The current version can be approved once no note is open;
