@@ -1,3 +1,4 @@
+import contextvars
 import json
 import os
 from urllib.error import HTTPError, URLError
@@ -32,13 +33,14 @@ def save_key(value):
         raise ValueError(f"Windows 凭据管理器无法保存 MiniMax Key（错误 {error.winerror}）。") from None
 
 
-# The web console sets the key it keeps for the running job; the Tk workbench leaves this empty.
-KEY_OVERRIDE = None
+# The web console sets the key it keeps for the running job (per job, so jobs running together do not mix keys);
+# the Tk workbench leaves this empty.
+KEY_OVERRIDE = contextvars.ContextVar("video_workbench_minimax_key", default=None)
 
 
 def load_key():
-    if KEY_OVERRIDE:
-        return KEY_OVERRIDE
+    if KEY_OVERRIDE.get():
+        return KEY_OVERRIDE.get()
     try:
         import pywintypes
         import win32cred
@@ -63,14 +65,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def synthesize(text, key):
+def synthesize(text, key, speed=1.0):
     payload = {
         "model": MODEL,
         "text": text,
         "stream": False,
         "language_boost": "Chinese",
         "output_format": "hex",
-        "voice_setting": {"voice_id": VOICE_ID, "speed": 1, "vol": 1, "pitch": 0},
+        "voice_setting": {"voice_id": VOICE_ID, "speed": round(min(2.0, max(0.5, speed)), 2), "vol": 1, "pitch": 0},
         "audio_setting": {"format": "wav", "sample_rate": 32000, "channel": 1},
     }
     request = Request(ENDPOINT, json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={

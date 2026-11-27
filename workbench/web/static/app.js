@@ -376,7 +376,7 @@ PAGES.system = () => { const s = ST.system;
     <div class="field"><label>数据目录</label><p class="mono small">${esc(ST.env.data_home)}</p></div>
     <div class="field"><label for="sy-port">端口 <span class="muted small">下次启动生效</span></label><input id="sy-port" class="in" type="number" value="${s.port}"></div>
     <div class="row between"><span>启动时自动打开窗口</span>${sw('id="sy-open"', s.open_window, "自动打开窗口")}</div>
-    <div class="field"><label for="sy-conc">同时生成 <span class="badge">规划中</span></label><select id="sy-conc" class="sel" disabled>${[1, 2, 3, 4].map(n => `<option ${n === s.concurrency ? "selected" : ""}>${n}</option>`).join("")}</select><span class="hint">任务队列做好后生效。4GB 内存建议 1 条。</span></div>
+    <div class="field"><label for="sy-conc">同时生成</label><select id="sy-conc" class="sel">${[1, 2, 3, 4].map(n => `<option value="${n}" ${n === s.concurrency ? "selected" : ""}>${n} 条</option>`).join("")}</select><span class="hint">几条视频可以一起生成，每条用自己的设置和服务。合成视频很吃内存和处理器：8GB 内存建议 1 到 2 条，16GB 以上可以 3 到 4 条。用同一个命令行模型（Codex、Claude Code）时，多条一起会更容易碰到它的次数限制。</span></div>
   </div><div class="ft"><button class="btn primary" data-act="savesys">保存</button></div></div>
   <div class="card"><div class="hd"><h2>设置备份</h2></div><div class="bd stack">
     <p class="small ink2">导出的文件包含服务、能力分配、模块、平台、门店和违规词，<b>不包含 API Key</b>。可以拿到另一台电脑导入。</p>
@@ -502,7 +502,7 @@ document.addEventListener("click", async e => {
     if (a === "addword") { const words = $("#w-words").value.trim(); if (!words) return toast("先填要提醒的词", "info"); if (UI.wordsDraft.custom.some(r => r.source === words)) return toast("这些词已经在规则里了", "info"); UI.wordsDraft.custom.push({ source: words, reason: $("#w-reason").value.trim() || "自定义", regex: $("#w-regex").checked, enabled: true }); return render(); }
     if (a === "savewords") { if (await act(() => api("PUT", "wording", UI.wordsDraft), "已保存")) { UI.wordsDraft = null; render(); } return; }
     if (a === "testwords") { const r = await api("POST", "wording/test", { text: $("#w-test").value }); $("#w-hits").innerHTML = r.hits.length ? r.hits.map(h => `<p style="color:var(--bad)">“${esc(h.phrase)}” · ${esc(h.reason)}</p>`).join("") : `<p style="color:var(--ok)">没有发现疑似违规说法。</p>`; return; }
-    if (a === "savesys") return act(() => api("PUT", "system", { values: { port: parseInt($("#sy-port").value, 10), open_window: $("#sy-open").checked } }), "已保存");
+    if (a === "savesys") return act(() => api("PUT", "system", { values: { port: parseInt($("#sy-port").value, 10), open_window: $("#sy-open").checked, concurrency: parseInt($("#sy-conc").value, 10) } }), "已保存");
     if (a === "export") { const data = await api("GET", "export"); const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
       const link = document.createElement("a"); link.href = url; link.download = `视频工作台设置-${new Date().toISOString().slice(0, 10)}.json`; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); return toast("已导出，不含 API Key"); }
   } catch (er) { toast(er.message, "alert-triangle", true); }

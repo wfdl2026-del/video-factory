@@ -166,30 +166,33 @@ class JobIsolation(unittest.TestCase):
         def log(note):
             pass
 
-    def test_waiting_job_keeps_its_minimax_key(self):
+    def test_jobs_side_by_side_keep_their_own_key_options_and_services(self):
+        """「同时生成」: two jobs in two threads at once; each sees only its own MiniMax key, options and router."""
         from workbench import minimax_voice
 
         def router_for(key):
             return ai.Router({"voice": [({"id": "minimax", "name": "MiniMax", "kind": "minimax"}, key)]})
 
-        seen = {}
-        with unittest.mock.patch.object(studio, "build_options", return_value=options.DEFAULT), \
-                unittest.mock.patch.object(studio, "build_router", side_effect=[router_for("key-one"), router_for("key-two")]):
-            first, second = studio.running(None, self.Job), studio.running(None, self.Job)
-            first.__enter__()
-
-            def later():
-                with second:
-                    seen["second"] = minimax_voice.KEY_OVERRIDE
-
-            waiting = threading.Thread(target=later)
-            waiting.start()
-            waiting.join(0.3)
-            seen["first"] = minimax_voice.KEY_OVERRIDE  # the second job is still waiting for the lock
-            first.__exit__(None, None, None)
-            waiting.join(5)
-        self.assertEqual(seen, {"first": "key-one", "second": "key-two"})
-        self.assertIsNone(minimax_voice.KEY_OVERRIDE)
+        seen, both_inside = {}, threading.Barrier(2, timeout=5)
+        builds = {"one": options.replace(options.DEFAULT, target_seconds=12), "two": options.replace(options.DEFAULT, target_seconds=25)}
+        with unittest.mock.patch.object(studio, "build_options", side_effect=lambda settings: builds[settings]), \
+                unittest.mock.patch.object(studio, "build_router", side_effect=lambda settings, log: router_for("key-" + settings)):
+            def job(name):
+                with studio.running(name, self.Job) as router:
+                    both_inside.wait()       # both jobs are running at this moment
+                    seen[name] = (minimax_voice.KEY_OVERRIDE.get(), options.get().target_seconds,
+                                  shot_labels.ROUTER is router, shot_labels.executable() is router)
+                    both_inside.wait()
+            threads = [threading.Thread(target=job, args=(name,)) for name in ("one", "two")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(seen, {"one": ("key-one", 12, True, True), "two": ("key-two", 25, True, True)})
+        # Outside a job nothing is left behind.
+        self.assertIsNone(minimax_voice.KEY_OVERRIDE.get())
+        self.assertIsNone(shot_labels.ROUTER)
+        self.assertEqual(options.get(), options.DEFAULT)
 
     def test_footage_changed_during_generation_is_kept(self):
         identifier = studio.create("素材改动")

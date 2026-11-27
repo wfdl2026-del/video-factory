@@ -20,7 +20,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from .. import archive, delivery, jianying_export, pipeline as p, quick_video
+from .. import archive, delivery, feishu_more, gdrive, jianying_export, pipeline as p, quick_video
 from . import copybook, environment, studio
 
 ISSUES = {"": "未标记", "reshoot": "待补拍", "revise": "需修改", "resolved": "已处理"}
@@ -187,7 +187,7 @@ def make_draft(settings, identifier, job):
     with studio.running(settings, job):
         project, ready = prepared(record, result)
         job.progress("正在准备剪映草稿…", 10)
-        draft = p.export_draft(project, ready, root, lambda note: job.progress(note))
+        draft = p.export_draft(project, ready, root, lambda note: job.progress(note), music=result.get("music"))
     if os.name != "nt":
         # Registering in 剪映's draft list needs 剪映 on Windows; the folder itself is complete.
         draft["warning"] = "这台电脑不是 Windows，草稿没有登记进剪映的草稿列表；把这个文件夹拷到装了剪映的电脑的草稿目录里就能打开。"
@@ -267,6 +267,7 @@ def feishu_target(settings, record, link):
 
 def send(settings, identifier, link, job):
     record, result = current(identifier)
+    studio.blocked_wording(settings, result)
     link, token = feishu_target(settings, record, link)
     environment.require("lark")
     video, which = deliverable(record, result)
@@ -277,15 +278,56 @@ def send(settings, identifier, link, job):
     if not reused:
         receipt = delivery.deliver(video, token, job.cancelled, lambda note: job.progress(note),
                                    title=Path(quick_video.save_name(result)).stem)
+    values = settings.module_values(settings.raw(), "feishu")
+    shops = settings.raw().get("shops") or []
+    shop = next((item for item in shops if item.get("default")), shops[0] if shops else {})
+    info = {"title": result["title"], "duration": result["duration"], "lines": [item["line"] for item in result.get("plan", [])],
+            "version": which, "missing": result.get("missing", ""), "shop": shop.get("name", "")}
+    if values.get("bitable_url") or values.get("notify_chat"):
+        job.progress("正在写多维表格、通知群…", 90)
+    receipt, notes = feishu_more.after_upload(video.parent, receipt, info, bitable=values.get("bitable_url", ""),
+                                              chat=values.get("notify_chat", ""))
+    if notes:
+        p.atomic_json(video.with_name(delivery.RECEIPT), receipt)
+        for note in notes:
+            job.log("· " + note)
     final = record.get("web_final") or {}
     if final.get("signature") == result["signature"]:
         archive.add_delivery(Path(final["path"]), token, receipt)
 
     def update(record):
         record["feishu_folder"] = link
-        record["quick_delivery"] = {**receipt, "version": which, "signature": result["signature"]}
+        record["quick_delivery"] = {**receipt, "version": which, "signature": result["signature"], "notes": notes}
     studio.change(identifier, update)
-    return {"url": receipt.get("url", ""), "name": receipt["name"], "reused": bool(reused)}
+    return {"url": receipt.get("url", ""), "name": receipt["name"], "reused": bool(reused), "notes": notes}
+
+
+def send_drive(settings, identifier, link, job):
+    """The deliverable to a Google Drive folder through rclone; reused when the same file is already there."""
+    record, result = current(identifier)
+    studio.blocked_wording(settings, result)
+    link = drive_target(settings, record, link)
+    environment.require("rclone")
+    video, which = deliverable(record, result)
+    job.progress(f"正在上传{which}到 Google Drive…", 10)
+    receipt = gdrive.upload(video, link, Path(quick_video.save_name(result)).stem, lambda note: job.progress(note))
+
+    def update(record):
+        record["gdrive_folder"] = link
+        record["gdrive_delivery"] = {**receipt, "version": which, "signature": result["signature"]}
+    studio.change(identifier, update)
+    return {"url": receipt["url"], "name": receipt["name"], "reused": receipt["reused"]}
+
+
+def drive_target(settings, record, link):
+    enabled, values = settings.module("gdrive")
+    if not enabled:
+        raise ValueError("「Google Drive」模块没打开，请在「功能模块」里打开。")
+    link = str(link or record.get("gdrive_folder") or values.get("folder") or "").strip()
+    if not link:
+        raise ValueError("填一个 Google Drive 文件夹链接（在「功能模块 → Google Drive」里可以设默认文件夹）。")
+    gdrive.folder_id(link)
+    return link
 
 
 def delivery_state(record, result):
@@ -293,7 +335,9 @@ def delivery_state(record, result):
     video, which = deliverable(record, result)
     edited = record.get("web_jianying") or {}
     draft = current_draft(record, result)
+    drive = record.get("gdrive_delivery") or {}
     return {"receipt": receipt if receipt.get("signature", result["signature"]) == result["signature"] else {},
+            "drive": drive if drive.get("signature") == result["signature"] else {}, "drive_folder": record.get("gdrive_folder", ""),
             "folder": record.get("feishu_folder", ""), "version": which, "file": str(video),
             "draft": {"name": draft["name"], "path": draft["draft"], "warning": draft.get("warning", ""),
                       "registered": draft.get("registered", False)} if draft else None,
@@ -302,14 +346,14 @@ def delivery_state(record, result):
 
 
 # ---------- several at once ----------
-def batch(settings, identifiers, link, package, folder, job):
+def batch(settings, identifiers, link, package, folder, job, drive=""):
     """批量交付: each chosen video to the same Feishu folder and/or exported as a publish package, in order.
 
     One failure does not stop the rest; the result lists what happened to each."""
     if not identifiers:
         raise ValueError("先勾选要交付的视频。")
-    if not link and not package:
-        raise ValueError("填飞书文件夹链接，或勾选导出发布包。")
+    if not link and not package and not drive:
+        raise ValueError("填飞书或 Google Drive 文件夹链接，或勾选导出发布包。")
     done = []
     for index, identifier in enumerate(identifiers, 1):
         if job.cancelled.is_set():
@@ -325,6 +369,10 @@ def batch(settings, identifiers, link, package, folder, job):
             if link:
                 sent = send(settings, identifier, link, job)
                 notes.append(("已在飞书（沿用回执）" if sent["reused"] else "已上传飞书") + "：" + sent["name"])
+                notes.extend(sent.get("notes") or [])
+            if drive:
+                sent = send_drive(settings, identifier, drive, job)
+                notes.append(("已在 Google Drive" if sent["reused"] else "已上传 Google Drive") + "：" + sent["name"])
             done.append({"id": identifier, "title": title, "ok": True, "message": "；".join(notes)})
         except (ValueError, OSError) as error:
             done.append({"id": identifier, "title": title, "ok": False, "message": str(error).splitlines()[0]})
@@ -352,12 +400,12 @@ def restore(output_name):
     draft = next((item for item in delivery.available_drafts() if Path(item["output"]).name == output_name), None)
     if not draft:
         raise ValueError("没有找到这份草稿。")
-    shelf = studio.library()
-    project = studio.projects.restore_project(draft, shelf.entries.get(shelf.active, {}))
-    project.update(mode="script", restored=True, web_updated=time.time(),
-                   script={"title": project["title"], "lines": [{"text": row["line"], **({"review": row["copy_review"]} if row.get("copy_review") else {})}
-                                                                 for row in project["rows"]]})
-    return shelf.add(project)
+    with studio.PROJECTS_LOCK:
+        shelf = studio.library()
+        project = studio.projects.restore_project(draft, shelf.entries.get(shelf.active, {}))
+        lines = [{"text": row["line"], **({"review": row["copy_review"]} if row.get("copy_review") else {})} for row in project["rows"]]
+        project.update(mode="script", restored=True, web_updated=time.time(), script={"title": project["title"], "lines": lines})
+        return shelf.add(project)
 
 
 def open_link(url):

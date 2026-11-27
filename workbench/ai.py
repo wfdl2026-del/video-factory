@@ -370,9 +370,9 @@ def installed(router):
     """Context manager: the pipeline's model calls go through router inside the block."""
     class _Installed:
         def __enter__(self):
-            shot_labels.ROUTER = router
+            self.token = shot_labels._ROUTER.set(router)
             return router
 
         def __exit__(self, *exc):
-            shot_labels.ROUTER = None
+            shot_labels._ROUTER.reset(self.token)
     return _Installed()

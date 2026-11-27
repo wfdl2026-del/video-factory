@@ -142,11 +142,20 @@ def lark_binary():
 
 
 def lark(binary, cwd, *args, timeout=35):
+    """A drive command of the 飞书 CLI as the workbench's bot; returns its data."""
+    return lark_run(binary, cwd, "drive", *args, timeout=timeout)
+
+
+def lark_run(binary, cwd, *args, timeout=35):
+    """Any 飞书 CLI command as the workbench's bot (profile video-workbench); returns the response's data.
+
+    Typed commands answer {"ok": true, "data": …}; the raw `api` command answers the Open API body
+    {"code": 0, "data": …}. Both are accepted, and both kinds of failure become a readable error."""
     env = os.environ.copy()
     env.update(LARKSUITE_CLI_NO_UPDATE_NOTIFIER="1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER="1")
     try:
         result = subprocess.run(
-            [str(binary), "--profile", PROFILE, "drive", *args, "--as", "bot", "--format", "json"],
+            [str(binary), "--profile", PROFILE, *args, "--as", "bot", "--format", "json"],
             cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace",
             timeout=timeout, creationflags=p.NO_WINDOW,
         )
@@ -154,6 +163,8 @@ def lark(binary, cwd, *args, timeout=35):
         raise TemporaryFeishuError("飞书请求超时。") from error
 
     output = result.stderr if result.returncode else result.stdout
+    if result.returncode and not re.search(r"(?m)^\s*\{", output):
+        output = result.stdout     # some commands print the error body on stdout
     try:
         json_start = re.search(r"(?m)^\s*\{", output)
         if not json_start:
@@ -161,6 +172,10 @@ def lark(binary, cwd, *args, timeout=35):
         response, _ = json.JSONDecoder().raw_decode(output[json_start.start():].lstrip())
     except ValueError as error:
         raise ValueError("飞书 CLI 未返回有效结果。请检查本机的飞书 CLI 配置与网络。") from error
+    if "ok" not in response and "code" in response:
+        if response.get("code") == 0 and not result.returncode:
+            return response.get("data") or {}
+        response = {"ok": False, "error": {"type": "api", "message": f"飞书返回错误 {response.get('code')}：{response.get('msg', '')}"}}
     if result.returncode or not response.get("ok"):
         error = response.get("error", {})
         link = error.get("console_url", "")
@@ -173,7 +188,7 @@ def lark(binary, cwd, *args, timeout=35):
         elif kind in ("network", "rate_limit"):
             raise TemporaryFeishuError(message)
         raise ValueError(f"{message}\n{link}".strip())
-    return response["data"]
+    return response.get("data") or {}
 
 
 def folder_files(binary, cwd, token):

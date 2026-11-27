@@ -1,13 +1,13 @@
 """Settings the one-click pipeline reads while it runs.
 
 The defaults are the values the pipeline used before the console existed, so the Tk workbench behaves as before.
-The web console builds an Options from its saved settings and applies it for the length of one generation job.
-Only one job applies options at a time (the lock), which is also how generation is scheduled.
+The web console builds an Options from its saved settings and applies it for the length of one job. Each job sees
+its own options (a context variable), so several videos can be generated at once with different settings.
 """
 
 from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, field, replace
-import threading
 
 DEFAULT_PLATFORM_STYLE = {
     "抖音": "标题一句话直给看点，15 到 30 字；3 到 5 个话题。",
@@ -48,8 +48,9 @@ class Options:
     opening_lead_ms: int = 300
     target_seconds: int = 20
     max_seconds: int = 30
-    # 清单核对
+    # 清单核对；不够清楚的条目是否也算要补拍
     coverage: bool = True
+    unclear_in_reshoot: bool = True
     # 字幕（1080×1920 画布）
     caption_font: str = "Microsoft YaHei"
     caption_size: int = 72
@@ -65,8 +66,15 @@ class Options:
     # 违规词：None 用内置规则，否则为 (pattern, reason) 列表
     wording_rules: tuple = None
     edge_voice: str = "zh-CN-YunyangNeural"
+    # 配音语速：1 是正常，0.5 到 2
+    voice_speed: float = 1.0
+    # 背景音乐：曲库文件夹（空 = 不加）和旁白下的音乐音量（%）
+    bgm_folder: str = ""
+    bgm_volume: int = 20
     # 对标拆解：旁白和对标原话的相似度（%）到这条线就退回重写
     similarity_alert: int = 40
+    # 本地导出：发布包文件夹的命名，可用 {标题} {日期} {时长}
+    export_pattern: str = "{标题}-发布包"
 
     def narration_chars(self):
         """Total narration length the plan asks for, from the target duration (20–30 s gave 85–110)."""
@@ -77,24 +85,21 @@ class Options:
 
 
 DEFAULT = Options()
-_current = DEFAULT
-_lock = threading.Lock()
+_current = contextvars.ContextVar("video_workbench_options", default=DEFAULT)
 
 
 def get():
-    return _current
+    return _current.get()
 
 
 @contextmanager
 def applied(options):
-    """Use these options for the pipeline calls inside the block (one block at a time)."""
-    global _current
-    with _lock:
-        _current = options
-        try:
-            yield options
-        finally:
-            _current = DEFAULT
+    """Use these options for the pipeline calls inside the block, in this job (thread or task) only."""
+    token = _current.set(options)
+    try:
+        yield options
+    finally:
+        _current.reset(token)
 
 
 __all__ = ["Options", "Platform", "DEFAULT", "get", "applied", "replace"]

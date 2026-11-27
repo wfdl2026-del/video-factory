@@ -17,6 +17,7 @@ try {
         if (-not $selected) { throw 'Windows 没有可用的本机语音，请配置 MiniMax。' }
     }
     $voice.SelectVoice($selected.VoiceInfo.Name)
+    if ($null -ne $job.rate) { $voice.Rate = [int]$job.rate }
     $format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(48000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,[System.Speech.AudioFormat.AudioChannel]::Mono)
     foreach ($item in $job.items) {
         $voice.SetOutputToWaveFile($item.path, $format)

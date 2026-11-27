@@ -1,7 +1,7 @@
 /* 视频项目: the four-step video workspace. Shares helpers and state with app.js (loaded first). */
 "use strict";
 
-const SV = { id: "", data: null, step: 0, beats: null, platform: "", job: null, uploads: [], editScript: false };
+const SV = { id: "", data: null, step: 0, beats: null, platform: "", job: null, uploads: [], editScript: false, music: null };
 const STATUS = { draft: ["", "草稿"], planned: ["info", "清单已出，等素材"], footage: ["info", "素材已放好"], ready: ["ok", "可以发"], reshoot: ["warn", "建议补拍"],
   approved: ["ok", "审片通过"], exported: ["ok", "已导出"], final: ["ok", "已定稿"], delivered: ["ok", "已交付飞书"] };
 const BATCH = { on: false, picked: new Set(), job: null, result: null };
@@ -32,6 +32,7 @@ function batchBar() {
   return `<div class="card" style="border-color:var(--accent)"><div class="bd stack">
     ${BATCH.on ? `<div class="row between"><b>已选 ${BATCH.picked.size} 条</b><span class="small muted">只交付已经生成过的视频；审过定稿的交付定稿文件</span></div>
     <div class="row" style="gap:8px;flex-wrap:wrap"><input id="sv-blink" class="in mono" style="flex:1;min-width:240px" placeholder="飞书文件夹链接（不填就只导出）" value="${esc(folder)}" aria-label="飞书文件夹链接">
+      ${ST.modules.gdrive.enabled ? `<input id="sv-bdrive" class="in mono" style="flex:1;min-width:240px" placeholder="Google Drive 文件夹链接（不填就不传）" value="${esc(ST.modules.gdrive.values.folder || "")}" aria-label="Google Drive 文件夹链接">` : ""}
       <label class="row small"><input type="checkbox" id="sv-bpack">同时导出发布包</label>
       <button class="btn primary" data-sv-batchgo ${BATCH.picked.size && !(j && j.status === "running") ? "" : "disabled"}>${I("send")}开始交付</button></div>` : ""}
     ${j && j.status === "running" ? `<div class="meter"><span class="small" style="flex:1">${esc(j.note || "")}</span><div class="bar" style="max-width:220px"><i style="width:${j.percent || 5}%"></i></div></div>` : ""}
@@ -69,6 +70,7 @@ async function openProject(id, step) {
 }
 async function loadProject() {
   try { SV.data = await api("GET", "projects/" + SV.id); } catch (e) { return fail(e); }
+  SV.music = ST.modules.bgm.enabled ? await api("GET", `projects/${SV.id}/music`).catch(() => null) : null;
   const d = SV.data;
   if (!SV.step) SV.step = d.result ? 3 : d.assets.length ? 2 : 1;
   SV.beats = d.result ? d.result.plan.map((b, i) => ({ shot: b.shot, line: b.line, o: b.line, os: b.shot, t: (d.result.timeline || [])[i] })) : null;
@@ -263,12 +265,25 @@ function stepResult() {
         <p class="small muted">套用的模板「${esc(r.template)}」来自对标拆解。超过 ${ST.modules.benchmark.values.similarity_alert}% 会退回重写；三次都没降下来时保留最后一版，请在下面逐句改。</p></div></div>` : ""}
       ${cov ? `<div class="card"><div class="hd"><h2>拍摄清单核对</h2><span class="small muted">${esc(r.summary)}</span></div>${cov}</div>` : ""}
       ${reviewCard}
+      ${musicCard(r)}
       <div class="card"><div class="hd"><div class="t"><h2>旁白和镜头</h2><span class="small muted">没改的句子沿用原来的配音和画面</span></div></div>${beats}</div>
       ${dirty ? `<div class="changed"><span>${I("pencil")} 有修改</span><div class="actions"><button class="btn sm" data-sv-undo>撤销</button><button class="btn primary sm" data-sv-remake>${I("refresh-cw")}按修改重新生成</button></div></div>`
         : `<div class="row" style="justify-content:flex-end"><button class="btn primary" data-sv-step="4">满意了，准备发布 ${I("arrow-right")}</button></div>`}
       ${selectionCard(r.selection, false)}
       ${services ? `<div class="card"><div class="hd"><h2>这次用到的服务</h2><button class="btn ghost sm" data-go="models">${I("settings-2")}模型与服务</button></div>${services}</div>` : ""}
     </div></div>`;
+}
+function musicCard(r) {
+  const m = SV.music; if (!m) return "";
+  const now = r.music ? r.music.name : "";
+  const options = [["auto", "按主题自动选一首"], ["none", "不加音乐"], ...m.tracks.map(t => [t, t])];
+  // Does this cut already have what is picked? "auto" is satisfied by any track the folder chose.
+  const changed = m.choice === "none" ? !!r.music : m.choice === "auto" ? !r.music : !r.music || r.music.name !== m.choice;
+  return `<div class="card"><div class="hd"><div class="t"><h2>背景音乐</h2>${now ? badge("info", now) : badge("", "没加")}</div></div><div class="bd stack">
+    ${m.tracks.length ? `<div class="row" style="gap:8px;flex-wrap:wrap"><select id="sv-music" class="sel" style="width:auto;max-width:100%" aria-label="背景音乐">${options.map(([k, t]) => `<option value="${esc(k)}" ${m.choice === k ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>
+      ${changed ? `<button class="btn primary sm" data-sv-remusic ${SV.job && SV.job.status === "running" ? "disabled" : ""}>${I("refresh-cw")}换上这首重新合成</button>` : ""}</div>
+      <span class="small muted">音量 ${ST.modules.bgm.values.duck}%，压在旁白下，开头淡入、结尾淡出。重新合成沿用原来的配音和画面，很快。</span>`
+      : `<p class="small muted">曲库文件夹里还没有音乐${m.folder ? `（<span class="mono">${esc(m.folder)}</span>）` : ""}。在「功能模块 → 背景音乐」里设文件夹，放进 mp3、m4a 或 wav。</p>`}</div></div>`;
 }
 function swapShot(i) {
   const r = SV.data.result, used = new Set(SV.beats.map(b => b.shot));
@@ -328,8 +343,15 @@ function handoffCards(r) {
       <p class="small ink2">把「${esc(dv.version || "工作台成片")}」上传到飞书云空间文件夹。同一个文件传过同一个文件夹就不再重复上传。</p>
       <div class="field"><label for="sv-flink">飞书文件夹链接</label><input id="sv-flink" class="in mono" value="${esc(link)}" placeholder="https://xxx.feishu.cn/drive/folder/…"></div>
       <div class="row" style="gap:8px"><button class="btn primary" data-sv-feishu ${busy ? "disabled" : ""}>${I("send")}上传飞书</button>${receipt.url ? `<button class="btn" data-sv-openlink="${esc(receipt.url)}">${I("external-link")}打开飞书成片</button>` : ""}</div>
-      ${receipt.name ? `<p class="small muted">${esc(receipt.name)}${receipt.version ? " · " + esc(receipt.version) : ""}</p>` : ""}</div></div>` : "";
-  return jianying + final + feishu;
+      ${receipt.name ? `<p class="small muted">${esc(receipt.name)}${receipt.version ? " · " + esc(receipt.version) : ""}</p>` : ""}
+      ${(receipt.notes || []).map(n => `<p class="small" style="color:${/没|不/.test(n.slice(0, 6)) ? "var(--warn)" : "var(--ok)"}">${esc(n)}</p>`).join("")}</div></div>` : "";
+  const gd = ST.modules.gdrive, drive = dv.drive || {};
+  const google = gd.enabled ? `<div class="card"><div class="hd"><h2>Google Drive</h2>${drive.url ? badge("ok", "已上传") : ""}</div><div class="bd stack">
+      <p class="small ink2">把「${esc(dv.version || "工作台成片")}」上传到 Google Drive 文件夹，不改文件夹的共享设置。</p>
+      <div class="field"><label for="sv-dlink">文件夹链接</label><input id="sv-dlink" class="in mono" value="${esc(dv.drive_folder || gd.values.folder || "")}" placeholder="https://drive.google.com/drive/folders/…"></div>
+      <div class="row" style="gap:8px"><button class="btn primary" data-sv-drive ${busy ? "disabled" : ""}>${I("cloud-upload")}上传 Google Drive</button>${drive.url ? `<button class="btn" data-sv-openlink="${esc(drive.url)}">${I("external-link")}打开</button>` : ""}</div>
+      ${drive.name ? `<p class="small muted">${esc(drive.name)}${drive.version ? " · " + esc(drive.version) : ""}</p>` : ""}</div></div>` : "";
+  return jianying + final + feishu + google;
 }
 function libraryPicker() {
   api("GET", "footage").then(r => {
@@ -353,7 +375,7 @@ function libraryPicker() {
 
 /* ---------- events ---------- */
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-sv-open],[data-sv-new],[data-sv-step],[data-sv-jobclose],[data-sv-batch],[data-sv-batchpick],[data-sv-batchgo],[data-sv-drafts],[data-sv-mode],[data-sv-savescript],[data-sv-editscript],[data-sv-fromcopy],[data-sv-lib],[data-sv-approve],[data-sv-withdraw],[data-sv-finalize],[data-sv-draft],[data-sv-editor],[data-sv-editorexport],[data-sv-pickedited],[data-sv-feishu],[data-sv-openlink],[data-sv-copylist],[data-sv-makelist],[data-sv-pick],[data-sv-rm],[data-sv-generate],[data-sv-seek],[data-sv-swap],[data-sv-up],[data-sv-del],[data-sv-undo],[data-sv-remake],[data-sv-tab],[data-sv-copyp],[data-sv-export],[data-sv-openfolder]");
+  const t = e.target.closest("[data-sv-open],[data-sv-new],[data-sv-step],[data-sv-jobclose],[data-sv-batch],[data-sv-batchpick],[data-sv-batchgo],[data-sv-drafts],[data-sv-mode],[data-sv-savescript],[data-sv-editscript],[data-sv-fromcopy],[data-sv-lib],[data-sv-approve],[data-sv-withdraw],[data-sv-finalize],[data-sv-draft],[data-sv-editor],[data-sv-editorexport],[data-sv-pickedited],[data-sv-feishu],[data-sv-drive],[data-sv-remusic],[data-sv-openlink],[data-sv-copylist],[data-sv-makelist],[data-sv-pick],[data-sv-rm],[data-sv-generate],[data-sv-seek],[data-sv-swap],[data-sv-up],[data-sv-del],[data-sv-undo],[data-sv-remake],[data-sv-tab],[data-sv-copyp],[data-sv-export],[data-sv-openfolder]");
   if (!t || t.closest(".drawer, .modal")) return;
   const ds = t.dataset;
   try {
@@ -362,8 +384,9 @@ document.addEventListener("click", async e => {
     if (ds.svStep) { SV.step = +ds.svStep; return render(); }
     if (ds.svBatch !== undefined) { BATCH.on = !BATCH.on; BATCH.picked.clear(); if (!BATCH.on && !(BATCH.job && BATCH.job.status === "running")) { BATCH.job = null; BATCH.result = null; } return render(); }
     if (ds.svBatchpick) { BATCH.picked.has(ds.svBatchpick) ? BATCH.picked.delete(ds.svBatchpick) : BATCH.picked.add(ds.svBatchpick); return render(); }
-    if (ds.svBatchgo !== undefined) { const link = $("#sv-blink").value.trim(), pack = $("#sv-bpack").checked; if (!link && !pack) return toast("填飞书文件夹链接，或勾选导出发布包", "info");
-      const r = await api("POST", "batch", { ids: [...BATCH.picked], link, package: pack }); return watchBatch(r.job); }
+    if (ds.svBatchgo !== undefined) { const link = $("#sv-blink").value.trim(), pack = $("#sv-bpack").checked, drive = (($("#sv-bdrive") || {}).value || "").trim();
+      if (!link && !pack && !drive) return toast("填飞书或 Google Drive 文件夹链接，或勾选导出发布包", "info");
+      const r = await api("POST", "batch", { ids: [...BATCH.picked], link, package: pack, drive }); return watchBatch(r.job); }
     if (ds.svDrafts !== undefined) return draftPicker();
     if (ds.svMode) { if ((SV.data.mode === "script" ? "script" : "ai") === ds.svMode) return; SV.data = await api("PATCH", "projects/" + SV.id, { mode: ds.svMode }); return render(); }
     if (ds.svEditscript) { SV.editScript = ds.svEditscript === "1"; return render(); }
@@ -378,6 +401,8 @@ document.addEventListener("click", async e => {
     if (ds.svEditorexport !== undefined) { const r = await api("POST", `projects/${SV.id}/editor-export`); watch(r.job); return render(); }
     if (ds.svPickedited !== undefined) { toast("在弹出的窗口里选剪映导出的 MP4…", "folder-open"); const r = await api("POST", `projects/${SV.id}/edited`); if (r.picked) toast("已选剪映精修版，交付时用它"); return loadProject(); }
     if (ds.svFeishu !== undefined) { const r = await api("POST", `projects/${SV.id}/feishu`, { link: $("#sv-flink").value.trim() }); watch(r.job); return render(); }
+    if (ds.svDrive !== undefined) { const r = await api("POST", `projects/${SV.id}/drive`, { link: $("#sv-dlink").value.trim() }); watch(r.job); return render(); }
+    if (ds.svRemusic !== undefined) { const r = await api("POST", `projects/${SV.id}/remake`, { edits: SV.data.result.plan.map(b => ({ shot: b.shot, line: b.line })) }); watch(r.job); return render(); }
     if (ds.svOpenlink) { const r = await api("POST", "open-link", { url: ds.svOpenlink }); return toast(r.message, "external-link"); }
     if (ds.svJobclose !== undefined) { SV.job = null; return render(); }
     if (ds.svCopylist !== undefined) { await navigator.clipboard.writeText(SV.data.shot_list_text); return toast("清单已复制，粘贴到微信发给拍摄的同事"); }
@@ -417,6 +442,7 @@ document.addEventListener("change", async e => {
   try {
     if (ds.svNote !== undefined) { const i = +ds.svNote, text = ($(`[data-sv-notetext="${i}"]`) || {}).value || ""; SV.data = await api("POST", `projects/${SV.id}/note`, { number: i + 1, kind: e.target.value, text }); return render(); }
     if (ds.svNotetext !== undefined) { const i = +ds.svNotetext, kind = ($(`[data-sv-note="${i}"]`) || {}).value || ""; SV.data = await api("POST", `projects/${SV.id}/note`, { number: i + 1, kind, text: e.target.value }); return; }
+    if (e.target.id === "sv-music") { SV.data = await api("PATCH", "projects/" + SV.id, { bgm: e.target.value }); SV.music.choice = e.target.value; return render(); }
     if (ds.svVer !== undefined) { SV.data = await api("PUT", `projects/${SV.id}/edited`, { use: ds.svVer === "1" }); return render(); }
   } catch (er) { fail(er); }
 });

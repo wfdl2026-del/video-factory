@@ -69,12 +69,15 @@ COMPONENTS = (
      "package": "@anthropic-ai/claude-code", "login": ["claude"], "for": "用 Claude Code 看素材、写清单和文案"},
     {"id": "lark", "name": "飞书命令行", "kind": "npm", "commands": ("lark-cli.exe", "lark-cli.cmd", "lark-cli"), "package": "@larksuite/cli",
      "login": ["lark-cli", "--profile", "video-workbench", "config", "init"], "for": "飞书交付"},
+    {"id": "rclone", "name": "rclone（Google Drive 上传）", "kind": "winget", "package": "Rclone.Rclone",
+     "commands": ("rclone.exe", "rclone"), "login": ["rclone", "config", "create", "video-workbench-gdrive", "drive", "scope", "drive"],
+     "for": "把成片上传到 Google Drive。装好后点「登录」，在浏览器里登录一次 Google 账号"},
     {"id": "jianying", "name": "剪映专业版", "kind": "app", "url": "https://www.capcut.cn/", "for": "剪映草稿精修和导出", "windows": True},
 )
 BY_ID = {item["id"]: item for item in COMPONENTS}
 # Which component a service kind or a module cannot work without.
 FOR_PROVIDER = {"edge": "edge_tts", "codex_cli": "codex", "claude_cli": "claude"}
-FOR_MODULE = {"feishu": "lark", "jianying": "jianying_draft", "understand": "ffmpeg", "subtitle": "ffmpeg", "cover": "pillow"}
+FOR_MODULE = {"feishu": "lark", "gdrive": "rclone", "jianying": "jianying_draft", "understand": "ffmpeg", "subtitle": "ffmpeg", "cover": "pillow"}
 
 
 class MissingComponent(ValueError):
@@ -103,7 +106,7 @@ def check(item):
     if kind == "node":
         npm = which("npm.cmd", "npm")
         return ("ok", npm) if npm else ("missing", "未安装")
-    if kind == "npm":
+    if kind in ("npm", "winget"):
         found = which(*item["commands"])
         return ("ok", found) if found else ("missing", "未安装")
     if kind == "app":
@@ -128,7 +131,7 @@ def installable(item):
         return False
     if item["kind"] == "ffmpeg":
         return WINDOWS
-    if item["kind"] == "node":
+    if item["kind"] in ("node", "winget"):
         return WINDOWS and bool(which("winget.exe", "winget"))
     return item["kind"] in ("python", "npm")
 
@@ -156,6 +159,11 @@ def install(component_id, job):
         install_ffmpeg(job)
     elif kind == "node":
         install_node(job)
+    elif kind == "winget":
+        job.progress(f"正在用 winget 安装{item['name']}…", 10)
+        job.run([which("winget.exe", "winget"), "install", "--id", item["package"], "-e", "--silent",
+                 "--accept-package-agreements", "--accept-source-agreements"])
+        refresh_path()
     elif kind == "npm":
         npm = which("npm.cmd", "npm")
         if not npm:
@@ -223,6 +231,9 @@ def refresh_path():
     appdata = os.environ.get("APPDATA")
     if appdata:
         folders.append(Path(appdata) / "npm")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        folders.append(Path(local) / "Microsoft" / "WinGet" / "Links")   # where winget puts portable apps like rclone
     for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
         if base:
             folders.append(Path(base) / "nodejs")

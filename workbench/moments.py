@@ -8,6 +8,7 @@ cut is placed around that moment.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import json
 import math
 from pathlib import Path
@@ -216,7 +217,10 @@ def find(project, progress, skipped=None):
 
         progress(f"正在逐秒看素材，找动作和结果（0/{len(footage)}）…")
         with ThreadPoolExecutor(max_workers=3) as pool:
-            found = list(pool.map(work, footage))
+            # Each segment call runs with this job's options and services (context variables do not cross into
+            # pool threads by themselves); one copy per call, since a context cannot be entered twice at once.
+            found = [future.result() for future in [pool.submit(contextvars.copy_context().run, work, item)
+                                                    for item in footage]]
     candidates = {}
     for (source, start, end), pieces in zip(footage, found):
         for piece, following in zip(pieces, pieces[1:] + [None]):

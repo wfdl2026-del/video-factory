@@ -13,9 +13,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
-from .. import ai, benchmark, minimax_voice, options, pipeline as p, projects, publish, quick_video, scripted, shot_list
+from .. import ai, benchmark, minimax_voice, music, options, pipeline as p, projects, publish, quick_video, scripted, shot_list
 from . import catalog, environment
 
 UPLOADS = p.DATA_HOME / "素材"
@@ -48,6 +49,11 @@ def build_options(settings):
         safe_side=max(item["side"] for item in enabled), safe_top=max(item["top"] for item in enabled),
         caption_bottom=max(item["bottom"] for item in enabled),
         cover_min=cover["min_chars"], cover_max=cover["max_chars"],
+        unclear_in_reshoot=module("coverage")["unclear_in_reshoot"],
+        export_pattern=module("export")["pattern"] or options.DEFAULT.export_pattern,
+        voice_speed=float(module("voice")["speed"] or 1.0),
+        bgm_folder=module("bgm")["folder"] if data["modules"]["bgm"]["enabled"] else "",
+        bgm_volume=module("bgm")["duck"],
         platforms=tuple(options.Platform(item["name"], item.get("tone", ""), item["title_max"], item["tags_max"],
                                          item.get("body", False), item.get("cover", "9:16")) for item in enabled),
         shop={key: shop[key] for key in ("name", "industry", "address", "visit", "points", "voice", "avoid") if shop.get(key)}
@@ -102,7 +108,7 @@ def running(settings, job):
             # before it lets go: a job waiting for the lock cannot have its key cleared by the one ahead.
             self.options = options.applied(build_options(settings))
             self.options.__enter__()
-            minimax_voice.KEY_OVERRIDE = minimax_key or None
+            self.key = minimax_voice.KEY_OVERRIDE.set(minimax_key or None)
             self.routed = ai.installed(router)
             self.routed.__enter__()
             return router
@@ -111,7 +117,7 @@ def running(settings, job):
             try:
                 self.routed.__exit__(*exc)
             finally:
-                minimax_voice.KEY_OVERRIDE = None
+                minimax_voice.KEY_OVERRIDE.reset(self.key)
                 self.options.__exit__(*exc)
     return Context()
 
@@ -187,7 +193,7 @@ def detail(identifier, record):
             "selection": result.get("selection"), "similarity": result.get("similarity"), "scripted": bool(result.get("scripted")),
             "signature": result["signature"],
             "template": result.get("template", ""),
-            "unclear": shot_list.unclear(result.get("checklist") or []), "summary": shot_list.summary(result.get("checklist") or []),
+            "unclear": quick_video.reshoot_unclear(result), "summary": shot_list.summary(result.get("checklist") or []),
             "publish": result.get("publish"), "publish_error": result.get("publish_error", ""),
             "wording": result.get("wording", []), "services": result.get("services", []), "folder": str(folder),
             "timeline": timeline(folder), "exported": record.get("web_exported", ""),
@@ -207,24 +213,30 @@ def timeline(folder):
     return [[round(clip["start_frame"] / p.FPS, 2), round(clip["end_frame"] / p.FPS, 2)] for clip in clips]
 
 
+PROJECTS_LOCK = threading.RLock()
+
+
 def change(identifier, update):
-    """Apply update(record) to the latest saved projects file and save it."""
-    shelf = library()
-    if identifier not in shelf.entries:
-        raise ValueError("没有这个视频项目。")
-    record = shelf.entries[identifier]
-    result = update(record)
-    record["web_updated"] = time.time()
-    shelf.save()
-    return result
+    """Apply update(record) to the latest saved projects file and save it. One change at a time, so two jobs that
+    finish together (videos generated side by side) cannot overwrite each other's record."""
+    with PROJECTS_LOCK:
+        shelf = library()
+        if identifier not in shelf.entries:
+            raise ValueError("没有这个视频项目。")
+        record = shelf.entries[identifier]
+        result = update(record)
+        record["web_updated"] = time.time()
+        shelf.save()
+        return result
 
 
 def create(title):
-    shelf = library()
-    previous = shelf.entries.get(shelf.active, {})
-    record = projects.new_project(title.strip()[:40] or "新视频", previous)
-    record["web_updated"] = time.time()
-    return shelf.add(record)
+    with PROJECTS_LOCK:
+        shelf = library()
+        previous = shelf.entries.get(shelf.active, {})
+        record = projects.new_project(title.strip()[:40] or "新视频", previous)
+        record["web_updated"] = time.time()
+        return shelf.add(record)
 
 
 def edit(identifier, values):
@@ -239,6 +251,11 @@ def edit(identifier, values):
             if len(topic) > 240:
                 raise ValueError("主题最多 240 字，用一句话说清楚就好。")
             record["quick_topic"] = topic
+        if "bgm" in values:
+            choice = str(values["bgm"] or music.AUTO)
+            if choice not in (music.AUTO, music.NONE) and ("/" in choice or "\\" in choice or len(choice) > 200):
+                raise ValueError("背景音乐只能从曲库里选。")
+            record["bgm"] = choice
         if "mode" in values:
             record["mode"] = "script" if values["mode"] == "script" else "ai"
         if "script" in values:
@@ -424,22 +441,37 @@ def finish(identifier, project, result, router):
             # Lines changed on the result page are the script from now on.
             record.setdefault("script", {})["lines"] = [{"text": item["line"], **({"review": item["review"]} if item.get("review") else {})}
                                                         for item in result.get("plan", [])]
-        for key in ("quick_shortage", "quick_selection", "review_notes", "web_review", "web_draft", "web_jianying"):
+        # Everything about the previous MP4 goes: the music can change without the lines or shots changing.
+        for key in ("quick_shortage", "quick_selection", "review_notes", "web_review", "web_draft", "web_jianying", "gdrive_delivery"):
             record.pop(key, None)
     change(identifier, update)
     return {"video": result["video"], "duration": result["duration"], "services": result["services"]}
 
 
+def blocked_wording(settings, result):
+    """违规词检查 set to 不改不让导出: the export and every upload stop while the cut still has flagged phrases."""
+    if settings.module_values(settings.raw(), "wording")["mode"] != "block" or not settings.raw()["modules"]["wording"]["enabled"]:
+        return
+    found = result.get("wording") or []
+    if found:
+        raise ValueError(f"还有 {len(found)} 处疑似违规说法（{'；'.join(found[:3])}）。「违规词检查」设成了不改不让导出："
+                         "在「看成片」里把这些句子改掉重新生成，或在「功能模块」里改成只提醒。")
+
+
 def export(settings, identifier, folder=""):
+    from . import handoff
+
     record = library().entries.get(identifier)
     result = quick_video.existing_result(record or {})
     if not result:
         raise ValueError("这条视频还没有生成过。")
+    blocked_wording(settings, result)
+    video, _ = handoff.deliverable(record, result)
     default = settings.module("export")[1]["folder"]
     parent = Path(folder or default or EXPORTS)
     parent.mkdir(parents=True, exist_ok=True)
     with options.applied(build_options(settings)):
-        target = publish.export(result, parent)
+        target = publish.export(result, parent, video)
     change(identifier, lambda record: record.__setitem__("web_exported", str(target)))
     return str(target)
 

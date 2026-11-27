@@ -298,11 +298,25 @@ def fallback_voice():
 
 
 def voice_profile(provider):
+    speed = options.get().voice_speed
+    # The rate is part of the profile only when it is not the normal one, so voices recorded before the setting
+    # existed are still reused.
+    rate = [round(speed, 2)] if abs(speed - 1) > 0.001 else []
     if provider == "minimax":
-        return [provider, minimax_voice.VOICE_ID, minimax_voice.MODEL, SAMPLE_RATE]
+        return [provider, minimax_voice.VOICE_ID, minimax_voice.MODEL, SAMPLE_RATE, *rate]
     if provider == "edge":
-        return [provider, options.get().edge_voice, SAMPLE_RATE]
-    return [provider, file_hash(ROOT / "workbench" / "voice.ps1"), SAMPLE_RATE]
+        return [provider, options.get().edge_voice, SAMPLE_RATE, *rate]
+    return [provider, file_hash(ROOT / "workbench" / "voice.ps1"), SAMPLE_RATE, *rate]
+
+
+def edge_rate(speed):
+    """Edge read-aloud takes the rate as a percentage change, e.g. "+20%"."""
+    return f"{round((min(2.0, max(0.5, speed)) - 1) * 100):+d}%"
+
+
+def windows_rate(speed):
+    """System.Speech takes -10..10; +10 is roughly three times as fast and -10 a third, so the scale is logarithmic."""
+    return max(-10, min(10, round(math.log(min(2.0, max(0.5, speed)), 3) * 10)))
 
 
 def signature(project):
@@ -318,7 +332,7 @@ def synthesize_windows(requests, scratch):
     if os.name != "nt":
         raise ValueError("Windows 本机语音只能在 Windows 上用。")
     job = scratch / "voice-request.json"
-    write_json(job, {"items": requests})
+    write_json(job, {"items": requests, "rate": windows_rate(options.get().voice_speed)})
     script = (ROOT / "workbench" / "voice.ps1").read_text(encoding="utf-8-sig")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -336,7 +350,7 @@ def synthesize_minimax(requests, scratch, progress):
     for index, request in enumerate(requests, 1):
         progress(f"MiniMax 正在合成第 {index}/{len(requests)} 句（沉稳高管）…")
         try:
-            source.write_bytes(minimax_voice.synthesize(request["text"], key))
+            source.write_bytes(minimax_voice.synthesize(request["text"], key, options.get().voice_speed))
             run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
                 "-ac", "1", "-ar", SAMPLE_RATE, "-c:a", "pcm_s16le", request["path"], timeout=30)
         except ValueError as error:
@@ -355,7 +369,8 @@ def synthesize_edge(requests, scratch, progress):
     for index, request in enumerate(requests, 1):
         progress(f"Edge 在线语音正在合成第 {index}/{len(requests)} 句…")
         try:
-            asyncio.run(edge_tts.Communicate(request["text"], options.get().edge_voice).save(str(source)))
+            asyncio.run(edge_tts.Communicate(request["text"], options.get().edge_voice,
+                                             rate=edge_rate(options.get().voice_speed)).save(str(source)))
             run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
                 "-ac", "1", "-ar", SAMPLE_RATE, "-c:a", "pcm_s16le", request["path"], timeout=30)
         except Exception as error:
@@ -724,7 +739,7 @@ def render_plates(prepared, progress):
     return plates
 
 
-def export_draft(project, prepared, root, progress):
+def export_draft(project, prepared, root, progress, music=None):
     import pyJianYingDraft as jy
 
     root = Path(root).expanduser().resolve()
@@ -774,6 +789,19 @@ def export_draft(project, prepared, root, progress):
             # The metadata reader rounds to milliseconds. Use the actual WAV sample count.
             audio.duration = round(pcm.getnframes() * 1_000_000 / pcm.getframerate())
         script.add_segment(jy.AudioSegment(audio, jy.Timerange(0, micros(prepared["frames"]))), "旁白")
+        if music and Path(music["path"]).is_file():
+            # The same track and level as the MP4, on its own track so the editor can swap or move it.
+            script.append_tracks([jy.TrackSpec(jy.TrackType.audio, "音乐")])
+            song = jy.AudioMaterial(music["path"], material_name=music["name"])
+            total, start = micros(prepared["frames"]), 0
+            while start < total and song.duration > 0:
+                length = min(song.duration, total - start)
+                piece = jy.AudioSegment(song, jy.Timerange(start, length), source_timerange=jy.Timerange(0, length),
+                                        volume=music["volume"] / 100)
+                if start == 0 or start + length >= total:
+                    piece.add_fade("0.6s" if start == 0 else 0, "1.2s" if start + length >= total else 0)
+                script.add_segment(piece, "音乐")
+                start += length
         script.save()
         content_path = staged / "draft_content.json"
         content = json.loads(content_path.read_text(encoding="utf-8"))

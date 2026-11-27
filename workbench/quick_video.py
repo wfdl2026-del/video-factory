@@ -7,7 +7,7 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 
-from . import benchmark, minimax_voice, moments, options, pipeline as p, publish, segments, shot_labels, shot_list
+from . import benchmark, minimax_voice, moments, music, options, pipeline as p, publish, segments, shot_labels, shot_list
 
 
 PREVIEW_FPS = 12
@@ -846,10 +846,11 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
         missing = " ".join(item for item in (base_missing, gap) if item)
     else:
         missing = base_missing
+    track = music.pick(project)
     plates = p.render_plates(prepared, progress)
     folder = prepared["folder"]
     video = folder / "成片.mp4"
-    progress("正在合成 MP4 和字幕…")
+    progress("正在合成 MP4、字幕" + ("和背景音乐…" if track else "…"))
     with TemporaryDirectory(prefix=".render-", dir=folder) as temporary:
         scratch = Path(temporary)
         rendered = scratch / video.name
@@ -857,8 +858,10 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
         listing.write_text("ffconcat version 1.0\n" + "".join(f"file '{plate.name}'\n" for plate in plates), encoding="utf-8")
         publish.safe_caption_ass(prepared["cuts"], folder / "字幕-安全区.ass")
         try:
+            sound = (["-stream_loop", "-1", "-i", track["path"], "-map", "0:v:0",
+                      *music.mix_args(track, prepared["frames"] / p.FPS)] if track else ["-map", "0:v:0", "-map", "1:a:0"])
             p.run("ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", listing.name,
-                  "-i", prepared["audio"], "-map", "0:v:0", "-map", "1:a:0", "-vf", "subtitles=字幕-安全区.ass",
+                  "-i", prepared["audio"], *sound, "-vf", "subtitles=字幕-安全区.ass",
                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "19", "-threads", "4",
                   "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", rendered, cwd=folder, timeout=240)
         finally:
@@ -884,7 +887,8 @@ def render(project, topic, title, beats, missing, candidates, progress, *, check
               "plan": plan, "checklist": list(checked), "publish": copy, "publish_error": copy_error,
               "template": (project.get("template") or {}).get("name", ""),
               "similarity": copied_share(beats, project.get("template")),
-              "wording": publish.warnings(beats, copy), "cover_frame": cover_frame(beats, candidates, copy)}
+              "wording": publish.warnings(beats, copy), "cover_frame": cover_frame(beats, candidates, copy),
+              "music": track, "reshoot_unclear": o.unclear_in_reshoot}
     p.write_json(folder / "一键成片.json", {**result, "beats": beats})
     return result, prepared
 
@@ -965,9 +969,15 @@ def remake(project, result, edits, progress):
     return fresh, prepared
 
 
+def reshoot_unclear(result):
+    """Shot-list items filmed but not clearly enough, when the 清单核对 setting counts them as reshoots (it did when
+    this video was made)."""
+    return shot_list.unclear(result.get("checklist") or []) if result.get("reshoot_unclear", True) else []
+
+
 def needs_reshoot(result):
-    """Something is missing, or a shot-list item was filmed but not clearly enough."""
-    return bool(result.get("missing") or shot_list.unclear(result.get("checklist") or []))
+    """Something is missing, or (by the setting) a shot-list item was filmed but not clearly enough."""
+    return bool(result.get("missing") or reshoot_unclear(result))
 
 
 def existing_result(project):

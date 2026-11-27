@@ -1,5 +1,6 @@
 """Suggest tags for imported clips from their visible content."""
 
+import contextvars
 import json
 import os
 from pathlib import Path
@@ -70,7 +71,19 @@ reason 用一句简短中文写画面里哪一点对应旁白，或欠缺什么�
 
 # The web console routes model calls by capability through a router it installs here for one job (see ai.py).
 # Every call site keeps passing whatever executable() returned; ask() hands router calls to the router.
-ROUTER = None
+_ROUTER = contextvars.ContextVar("video_workbench_router", default=None)
+
+
+def router():
+    """The routed services of the job running in this thread (or task), or None outside a console job."""
+    return _ROUTER.get()
+
+
+def __getattr__(name):
+    # shot_labels.ROUTER keeps working for callers; each job sees its own router.
+    if name == "ROUTER":
+        return _ROUTER.get()
+    raise AttributeError(name)
 
 
 def find_codex():
@@ -93,8 +106,8 @@ def find_claude():
 def executable():
     """The routed services when the console runs a job; otherwise the vision CLI: Codex by default, Claude Code
     when chosen or when Codex is absent."""
-    if ROUTER is not None:
-        return ROUTER
+    if router() is not None:
+        return router()
     choice = os.environ.get("VIDEO_WORKBENCH_AI", "").strip().lower()
     if choice != "claude":
         found = find_codex()
@@ -109,7 +122,7 @@ def executable():
 
 def voices():
     """Voice choices in route order as (pipeline voice name, report(ok, reason)), or [] outside a routed job."""
-    return ROUTER.voices() if ROUTER is not None else []
+    return router().voices() if router() is not None else []
 
 
 def is_claude(binary):

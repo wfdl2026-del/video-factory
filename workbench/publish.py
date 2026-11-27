@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 from tempfile import TemporaryDirectory
 
 from . import options, pipeline as p, shot_labels, shot_list, wording
@@ -212,17 +213,25 @@ def free_folder(parent, name):
     return target
 
 
-def export(result, parent):
-    """Write the publish package (video, two covers, copy text) into a new folder under parent."""
+def package_name(result, pattern):
+    """The publish folder's name from the 本地导出 pattern: {标题}, {日期} (2026-11-27) and {时长} (21秒)."""
+    name = (pattern or "{标题}-发布包").replace("{标题}", result["title"]).replace("{日期}", time.strftime("%Y-%m-%d"))
+    return name.replace("{时长}", f"{round(result['duration'])}秒")
+
+
+def export(result, parent, video=None):
+    """Write the publish package (video, two covers, copy text) into a new folder under parent.
+
+    video: the file that goes out when it is not the workbench cut (the 定稿 copy or 剪映's fine-tuned export)."""
     copy = result.get("publish")
     title = result["title"]
     parent = Path(parent)
-    target = free_folder(parent, f"{title}-发布包")
+    target = free_folder(parent, package_name(result, options.get().export_pattern))
     with TemporaryDirectory(prefix=".video-workbench-", dir=parent) as scratch:
         stage = Path(scratch) / "package"
         stage.mkdir()
         safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title).strip(" .") or "短视频"
-        shutil.copyfile(result["video"], stage / f"{safe_title}.mp4")
+        shutil.copyfile(video or result["video"], stage / f"{safe_title}.mp4")
         frame = frame_at(result["cover_frame"]["path"], result["cover_frame"]["ms"], Path(scratch))
         cover_title = copy["cover_title"] if copy else title[:12]
         cover(frame, cover_title, (WIDTH, HEIGHT), stage / "封面-竖版9比16.jpg")
@@ -241,7 +250,7 @@ def export(result, parent):
             lines += ["", "发布前请改写这些疑似违规说法："] + [f"- {item}" for item in result["wording"]]
         if result.get("missing"):
             lines += ["", "补拍建议：" + result["missing"]]
-        unclear = shot_list.unclear(result.get("checklist") or [])
+        unclear = shot_list.unclear(result.get("checklist") or []) if result.get("reshoot_unclear", True) else []
         if unclear:
             lines += ["", "拍到了但不够清楚，最好重拍："] + [f"- {line}" for line in unclear]
         (stage / "发布文案.txt").write_text("\n".join(lines) + "\n", encoding="utf-8-sig")

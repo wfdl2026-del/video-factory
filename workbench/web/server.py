@@ -14,7 +14,7 @@ import re
 import secrets
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
-from .. import pipeline as p, quick_video
+from .. import music, pipeline as p, quick_video
 from . import benchmarks, catalog, copybook, environment, footage, handoff, providers, studio
 from .. import benchmark
 from .jobs import Jobs
@@ -149,10 +149,15 @@ class Console:
         if route == ("POST", "batch"):
             ids = [str(item) for item in body.get("ids") or []][:50]
             link, package, folder = str(body.get("link", "")).strip(), bool(body.get("package")), str(body.get("folder", "")).strip()
+            drive = str(body.get("drive", "")).strip()
             if link:
                 handoff.feishu_target(s, {}, link)   # a wrong link fails now, not after the first video
                 environment.require("lark")
-            job = self.jobs.start("batch", f"批量交付 {len(ids)} 条", lambda job: handoff.batch(s, ids, link, package, folder, job))
+            if drive:
+                handoff.drive_target(s, {}, drive)
+                environment.require("rclone")
+            job = self.jobs.start("batch", f"批量交付 {len(ids)} 条",
+                                  lambda job: handoff.batch(s, ids, link, package, folder, job, drive=drive))
             return {"job": job.id}
         if route == ("POST", "open-link"):
             return {"message": handoff.open_link(body.get("url", ""))}
@@ -282,8 +287,9 @@ class Console:
         busy = [job for job in self.jobs.running() if getattr(job, "project", "") == identifier]
         if busy:
             return {"job": busy[0].id}
-        if kind == "generate" and self.jobs.running("generate"):
-            raise ValueError("另一条视频正在生成，等它完成再开始（同时生成的条数在「系统」里设置，现在是 1 条）。")
+        limit = self.settings.raw()["system"].get("concurrency", 1)
+        if kind == "generate" and len(self.jobs.running("generate")) >= limit:
+            raise ValueError(f"已经有 {limit} 条视频在生成，等其中一条完成再开始（同时生成的条数在「系统」里设置）。")
         job = self.jobs.start(kind, title, work)
         job.project = identifier
         return {"job": job.id}
@@ -361,6 +367,17 @@ class Console:
             studio.change(identifier, lambda record: record.__setitem__("feishu_folder", link))
             environment.require("lark")
             return self.start(identifier, "feishu", "上传飞书", lambda job: handoff.send(s, identifier, body.get("link", ""), job))
+        if action == "drive" and method == "POST":
+            record = studio.library().entries.get(identifier) or {}
+            link = handoff.drive_target(s, record, body.get("link", ""))
+            studio.change(identifier, lambda record: record.__setitem__("gdrive_folder", link))
+            environment.require("rclone")
+            return self.start(identifier, "gdrive", "上传 Google Drive", lambda job: handoff.send_drive(s, identifier, link, job))
+        if action == "music" and method == "GET":
+            folder = s.module_values(s.raw(), "bgm")["folder"]
+            return {"enabled": s.raw()["modules"]["bgm"]["enabled"], "folder": folder,
+                    "tracks": [item.name for item in music.tracks(folder)],
+                    "choice": (studio.library().entries.get(identifier) or {}).get("bgm") or music.AUTO}
         raise LookupError
 
     # ---------- 文案库 ----------
