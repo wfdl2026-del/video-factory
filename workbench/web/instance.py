@@ -173,6 +173,24 @@ def wait_exit(pids, seconds):
     return left
 
 
+def program_of(pid):
+    """The program file of a running process, or "" (Windows only)."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+    k = kernel32()
+    handle = k.OpenProcess(0x1000, False, int(pid))     # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        name = ctypes.create_unicode_buffer(1024)
+        return name.value if k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)) else ""
+    finally:
+        k.CloseHandle(handle)
+
+
 def processes_from(folder):
     """[(pid, executable)] of processes whose program file is inside folder (not this process)."""
     found = []

@@ -2,6 +2,8 @@
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="wb-token"]').content;
+/* The window title carries this console's port: a second start finds this window by it (workbench/web/__main__.py). */
+if (location.port) document.title = `视频工作台 · ${location.port}`;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);

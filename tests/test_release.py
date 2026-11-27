@@ -471,24 +471,68 @@ class StopForUninstall(unittest.TestCase):
 
 
 class OneWindow(unittest.TestCase):
-    def test_an_open_window_is_brought_forward_instead_of_opening_another(self):
-        with mock.patch.object(start, "focus_window", return_value=True), mock.patch.object(start.subprocess, "Popen") as popen, \
-                mock.patch.object(start.webbrowser, "open") as browser, mock.patch("builtins.print"):
-            start.open_window("http://127.0.0.1:8765/")
-        popen.assert_not_called()
-        browser.assert_not_called()
+    """A second start brings this console's own Edge window forward, and never another program's window."""
+
+    EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+    def test_only_this_consoles_edge_window_counts(self):
+        cases = [
+            ("视频工作台 · 8765", self.EDGE, True),                                   # the app window
+            ("视频工作台 · 8765 - 个人 - Microsoft Edge", self.EDGE, True),           # a normal Edge window on our tab
+            ("视频工作台 - ego", r"C:\Users\qa\AppData\Local\Ego\ego.exe", False),     # Codex's case: Ego preview
+            ("视频工作台 · 8765", r"C:\Users\qa\AppData\Local\Ego\ego.exe", False),    # same title, not Edge
+            ("视频工作台 · 8777", self.EDGE, False),                                  # an old window of another port
+            ("视频工作台", self.EDGE, False),                                         # a page from before titles had the port
+            ("视频工作台 · 87650", self.EDGE, False),
+            ("视频工作台 · 8765", "", False),                                         # owner unknown
+        ]
+        for title, program, expected in cases:
+            with self.subTest(title=title, program=program):
+                self.assertIs(start.is_workbench_window(title, program, 8765), expected)
+
+    def test_the_page_sets_the_title_the_launcher_looks_for(self):
+        script = (ROOT / "workbench" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("document.title = `视频工作台 · ${location.port}`", script)
+        self.assertEqual(start.window_title(8765), "视频工作台 · 8765")
+
+    def opened(self, url, windows):
+        """open_window as on Windows, with the open windows given as {port: handles}; returns what was launched."""
+        focused = []
+
+        def focus(port):
+            if windows.get(port):
+                focused.append(port)
+                return True
+            return False
+
+        with mock.patch.object(start, "ON_WINDOWS", True), mock.patch.object(start, "focus_window", side_effect=focus), \
+                mock.patch.object(start, "edge", return_value=self.EDGE), \
+                mock.patch.object(start.subprocess, "Popen") as popen, mock.patch.object(start.webbrowser, "open") as browser:
+            start.open_window(url)
+        browser.assert_not_called()     # on Windows the page opens in an Edge app window
+        return focused, [call.args[0] for call in popen.call_args_list]
+
+    def test_the_right_window_is_brought_forward_instead_of_opening_another(self):
+        focused, launched = self.opened("http://127.0.0.1:8765/", {8765: [1]})
+        self.assertEqual((focused, launched), ([8765], []))
 
     def test_a_closed_window_is_opened_again(self):
-        with mock.patch.object(start, "focus_window", return_value=False), mock.patch.object(start, "edge", return_value="msedge"), \
-                mock.patch.object(start.os, "name", "nt"), mock.patch.object(start.subprocess, "Popen") as popen:
-            start.open_window("http://127.0.0.1:8765/")
-        self.assertEqual(popen.call_args[0][0][:2], ["msedge", "--app=http://127.0.0.1:8765/"])
+        focused, launched = self.opened("http://127.0.0.1:8765/", {})
+        self.assertEqual(focused, [])
+        self.assertEqual(launched, [[self.EDGE, "--app=http://127.0.0.1:8765/", "--window-size=1360,880"]])
 
     def test_on_another_port_a_new_window_is_opened(self):
-        with mock.patch.object(start, "focus_window", return_value=True) as focus, mock.patch.object(start.webbrowser, "open") as browser:
-            start.open_window("http://127.0.0.1:50000/", reuse=False)
-        focus.assert_not_called()
-        browser.assert_called_once()
+        # Only a window of the old port is open: it is left alone and the new address gets its own window.
+        focused, launched = self.opened("http://127.0.0.1:50000/", {8765: [1]})
+        self.assertEqual(focused, [])
+        self.assertEqual(launched, [[self.EDGE, "--app=http://127.0.0.1:50000/", "--window-size=1360,880"]])
+
+    def test_without_windows_apis_the_default_browser_opens(self):
+        with mock.patch.object(start, "ON_WINDOWS", False), mock.patch.object(start.subprocess, "Popen") as popen, \
+                mock.patch.object(start.webbrowser, "open") as browser:
+            start.open_window("http://127.0.0.1:8765/")
+        popen.assert_not_called()
+        browser.assert_called_once_with("http://127.0.0.1:8765/")
 
 
 if __name__ == "__main__":
