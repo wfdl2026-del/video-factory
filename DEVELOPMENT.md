@@ -284,4 +284,4 @@
 
 每一项先记录操作入口、产物和一个能判定成败的例子，开发完成后再做一次针对性实测。需要比较新功能效果时用新输入，旧样片留作回归用例。记录实际匹配和人工修改数量，后续再比较生产耗时。工作台生成成功只说明制作流程跑通，经营结果应按真实发布和询盘记录评价。
 
-协作开发从 [Video Factory 私有仓库](https://github.com/wfdl2026-del/video-factory) 的 `main` 分支开始。每项验收通过后提交并推送，记录可复现的操作和已知限制。源码版运行 `python -m workbench` 打开网页工作台，需本机有 Python 3.11、`requirements.txt` 中的依赖、FFmpeg 和 FFprobe；模型在「配置中心」里配。项目、媒体、语音凭据和飞书回执留在本机数据目录。
+协作开发从 [Video Factory 仓库](https://github.com/wfdl2026-del/video-factory) 的 `main` 分支开始。每项验收通过后提交并推送，记录可复现的操作和已知限制。源码版运行 `python -m workbench` 打开网页工作台，需本机有 Python 3.11、`requirements.txt` 中的依赖、FFmpeg 和 FFprobe；模型在「配置中心」里配。项目、媒体、语音凭据和飞书回执留在本机数据目录。
