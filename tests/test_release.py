@@ -479,8 +479,8 @@ class OneWindow(unittest.TestCase):
         cases = [
             ("视频工作台 · 8765", self.EDGE, True),                                   # the app window
             ("视频工作台 · 8765 - 个人 - Microsoft Edge", self.EDGE, True),           # a normal Edge window on our tab
-            ("视频工作台 - ego", r"C:\Users\qa\AppData\Local\Ego\ego.exe", False),     # Codex's case: Ego preview
-            ("视频工作台 · 8765", r"C:\Users\qa\AppData\Local\Ego\ego.exe", False),    # same title, not Edge
+            ("视频工作台 - ego", r"C:\Program Files\Ego\ego.exe", False),             # Ego preview, not this app
+            ("视频工作台 · 8765", r"C:\Program Files\Ego\ego.exe", False),            # same title, not Edge
             ("视频工作台 · 8777", self.EDGE, False),                                  # an old window of another port
             ("视频工作台", self.EDGE, False),                                         # a page from before titles had the port
             ("视频工作台 · 87650", self.EDGE, False),
